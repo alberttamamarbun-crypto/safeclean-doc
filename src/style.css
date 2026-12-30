@@ -210,6 +210,113 @@ button {
   background: #fff;
 }
 
+.corner-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.corner-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.corner-stage-shell {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  overflow: visible;
+}
+
+.corner-stage {
+  position: relative;
+  flex: 0 0 auto;
+  margin: 0 auto;
+  background: #fff;
+  line-height: 0;
+  overflow: visible;
+}
+
+.corner-stage-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 6px;
+  background: #fff;
+  pointer-events: none;
+}
+
+.corner-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.corner-quad {
+  fill: rgba(15, 118, 110, 0.16);
+  stroke: var(--primary);
+  stroke-width: 3;
+  stroke-linejoin: round;
+}
+
+.corner-handle {
+  position: absolute;
+  z-index: 2;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  margin: 0;
+  padding: 0;
+  transform: translate(-50%, -50%);
+  border: 2px solid var(--primary);
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.corner-handle::after {
+  content: '';
+  position: absolute;
+  inset: 12px;
+  border-radius: 50%;
+  background: var(--primary);
+}
+
+.corner-handle:active {
+  cursor: grabbing;
+}
+
+.corner-handle:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.corner-handle:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 3px;
+}
+
+.corner-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: center;
+}
+
+.corner-toolbar .button {
+  flex: 1 1 auto;
+}
+
 .preview-caption {
   display: flex;
   flex-direction: column;

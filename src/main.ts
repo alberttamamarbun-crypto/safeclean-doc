@@ -2,8 +2,18 @@ import './style.css'
 import {
   validateImageBlob,
   type ImageValidationResult,
+  type ValidatedImageInfo,
 } from './core/imageValidation.ts'
+import {
+  detectDocumentQuad,
+  extractDocumentImage,
+} from './core/documentScan.ts'
 import { createCameraController } from './ui/camera.ts'
+import {
+  createCornerEditorController,
+  type CornerEditorApplyPayload,
+  type CornerEditorController,
+} from './ui/cornerEditor.ts'
 import { createFileInputButton } from './ui/fileUpload.ts'
 import {
   createPreviewController,
@@ -94,6 +104,8 @@ status.setAttribute('role', 'status')
 status.setAttribute('aria-live', 'polite')
 status.dataset.kind = 'info'
 
+const editorHost = createElement('div', 'editor-host')
+
 const previewActions = createElement('div', 'preview-actions')
 previewActions.hidden = true
 
@@ -118,10 +130,18 @@ const footer = createElement(
   'Zero-Upload: file tidak pernah dikirim ke server dan tidak disimpan permanen.',
 )
 
-main.append(actionsSection, status, preview.root, previewActions, footer)
+main.append(actionsSection, status, editorHost, preview.root, previewActions, footer)
 app.append(header, main)
 
+interface SourcePage {
+  blob: Blob
+  name: string
+  info: ValidatedImageInfo
+}
+
 let validationToken = 0
+let editor: CornerEditorController | null = null
+let sourcePage: SourcePage | null = null
 
 function setStatus(message: string, kind: 'info' | 'error' | 'success'): void {
   status.textContent = message
@@ -151,16 +171,144 @@ function stopCameraForFilePicker(): void {
   setCameraActive(false)
 }
 
-function applyValidatedImage(
+function getErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message) return error.message
+  return fallback
+}
+
+function showPreview(blob: Blob, name: string, info: ValidatedImageInfo): void {
+  preview.setPreview(blob, createPreviewMeta(name, info))
+  previewActions.hidden = false
+}
+
+function disposeEditor(): void {
+  const current = editor
+  editor = null
+  current?.destroy()
+  editorHost.replaceChildren()
+}
+
+function createCroppedName(originalName: string): string {
+  const dot = originalName.lastIndexOf('.')
+  const base = dot > 0 ? originalName.slice(0, dot) : originalName
+  return `${base || 'dokumen'}-scan.jpg`
+}
+
+function handleCancelEditor(token: number): void {
+  if (token !== validationToken) return
+  validationToken += 1
+  disposeEditor()
+  const source = sourcePage
+  if (source) {
+    showPreview(source.blob, source.name, source.info)
+    setStatus(
+      'Koreksi sudut dibatalkan. Pratinjau gambar asli ditampilkan.',
+      'info',
+    )
+  } else {
+    preview.clear()
+    previewActions.hidden = true
+    setStatus('Koreksi sudut dibatalkan.', 'info')
+  }
+}
+
+async function handleApplyCrop(
+  token: number,
+  payload: CornerEditorApplyPayload,
+): Promise<void> {
+  const source = sourcePage
+  if (!source || token !== validationToken) return
+  setStatus('Menerapkan koreksi sudut...', 'info')
+
+  try {
+    const extracted = await extractDocumentImage(
+      source.blob,
+      payload.quad,
+      payload.rotation,
+    )
+
+    if (token !== validationToken || sourcePage !== source) return
+
+    disposeEditor()
+    sourcePage = null
+    showPreview(
+      extracted.blob,
+      createCroppedName(source.name),
+      extracted.info,
+    )
+    setStatus(
+      `Koreksi sudut selesai (${extracted.info.width}×${extracted.info.height} px).`,
+      'success',
+    )
+  } catch (error) {
+    if (token !== validationToken || sourcePage !== source) return
+    setStatus(
+      getErrorMessage(error, 'Koreksi sudut gagal diproses. Coba lagi.'),
+      'error',
+    )
+  }
+}
+
+async function openCornerEditor(
   blob: Blob,
   name: string,
-  result: Extract<ImageValidationResult, { ok: true }>,
-): void {
-  preview.setPreview(blob, createPreviewMeta(name, result.info))
-  previewActions.hidden = false
+  info: ValidatedImageInfo,
+): Promise<void> {
+  const token = validationToken
+  disposeEditor()
+  preview.clear()
+  previewActions.hidden = true
+  fallbackPanel.hidden = true
+  sourcePage = { blob, name, info }
+  setStatus('Mendeteksi tepi dokumen...', 'info')
+
+  let detection: Awaited<ReturnType<typeof detectDocumentQuad>>
+  try {
+    detection = await detectDocumentQuad(blob)
+  } catch (error) {
+    if (token !== validationToken) return
+    showPreview(blob, name, info)
+    setStatus(
+      getErrorMessage(error, 'Dokumen gagal dideteksi. Coba lagi.'),
+      'error',
+    )
+    return
+  }
+
+  if (token !== validationToken) return
+
+  let controller: CornerEditorController
+  try {
+    controller = await createCornerEditorController({
+      blob,
+      initialQuad: detection.quad,
+      onApply: (payload) => handleApplyCrop(token, payload),
+      onCancel: () => {
+        handleCancelEditor(token)
+      },
+    })
+  } catch (error) {
+    if (token !== validationToken) return
+    showPreview(blob, name, info)
+    setStatus(
+      getErrorMessage(error, 'Editor sudut gagal dibuka. Coba lagi.'),
+      'error',
+    )
+    return
+  }
+
+  if (token !== validationToken) {
+    controller.destroy()
+    return
+  }
+
+  editor = controller
+  editorHost.append(controller.root)
   setStatus(
-    `Halaman siap (${result.info.width}×${result.info.height} px).`,
-    'success',
+    detection.usedFallback
+      ? 'Sudut dokumen tidak terdeteksi otomatis. Sesuaikan keempat titik secara manual.'
+      : 'Deteksi selesai. Geser keempat sudut bila perlu, lalu terapkan crop.',
+    detection.usedFallback ? 'info' : 'success',
   )
 }
 
@@ -186,7 +334,7 @@ async function handleFile(file: File): Promise<void> {
     return
   }
 
-  applyValidatedImage(file, file.name, result)
+  await openCornerEditor(file, file.name, result.info)
 }
 
 const camera = createCameraController(video, {
@@ -228,7 +376,7 @@ const camera = createCameraController(video, {
       return
     }
 
-    applyValidatedImage(file, name, result)
+    await openCornerEditor(file, name, result.info)
   },
   onStop: () => {
     setCameraActive(false)
@@ -276,6 +424,8 @@ cancelButton.addEventListener('click', () => {
 
 deleteButton.addEventListener('click', () => {
   validationToken += 1
+  disposeEditor()
+  sourcePage = null
   preview.clear()
   previewActions.hidden = true
   setStatus('Pratinjau dihapus dari memori.', 'info')
@@ -283,6 +433,8 @@ deleteButton.addEventListener('click', () => {
 
 resetButton.addEventListener('click', () => {
   validationToken += 1
+  disposeEditor()
+  sourcePage = null
   camera.stop()
   setCameraActive(false)
   preview.clear()
@@ -295,6 +447,8 @@ window.addEventListener(
   'pagehide',
   () => {
     validationToken += 1
+    disposeEditor()
+    sourcePage = null
     camera.dispose()
     preview.dispose()
   },
