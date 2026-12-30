@@ -1,0 +1,39 @@
+# Progress & Plan — SafeClean (PrivasiDoc) v1.0
+
+## Status Saat Ini
+- **Fase aktif:** Minggu 1 — Setup & Mesin Scanner
+- **Tugas berikutnya:** 1.2 Pasang konfigurasi `vite-plugin-pwa`, `public/_headers` (CSP ketat), & deploy awal HTTPS
+- **Blocker / Catatan:** `crypto-js@4.2.0` (deprecated), 4 *moderate* dev-only di `vite-plugin-pwa`, dan `postinstall` `tesseract.js` tidak di-approve — seluruhnya sudah dicatat di `docs/SECURITY.md`.
+
+---
+
+## Minggu 1: Pondasi PWA, CSP, & Scanner (Hari 1–7)
+- - [x] **1.1** Cek versi Node/Git, buat repo, init Vite Vanilla TS + install paket inti (`docs` + `AGENTS.md`)
+- [ ] **1.2** Pasang konfigurasi `vite-plugin-pwa`, `public/_headers` (CSP ketat), & deploy awal HTTPS
+- [ ] **1.3** `(F-01)` Modul kamera `getUserMedia` + fallback `<input type="file" accept="image/*" capture="environment">`
+- [ ] **1.4** `(F-01)` Integrasi `scanic` (deteksi 4 sudut, editor geser manual, putar 90°, tanpa `detector: 'ml'` CDN)
+- [ ] **1.5** `(F-02)` 4 filter dokumen di Canvas + batas dimensi/piksel + simpan halaman sebagai `Blob`
+
+## Minggu 2: Mesin Privasi & PDF Lengkap (Hari 8–14)
+- [ ] **2.1** `(F-03)` Metadata Inspector & Stripper (`exifr` + info PDF) dengan ringkasan sebelum/sesudah
+- [ ] **2.2** `(F-04)` True Redaction di Canvas (flatten piksel permanen) + `verify()` via `pdfjs-dist` = 0 teks
+- [ ] **2.3** `(F-05)` Smart Watermark miring dinamis (tujuan, tanggal otomatis, transparansi)
+- [ ] **2.4** `(F-02)` Kelola multi-halaman (gabung PDF lama + foto baru, urutkan, hapus, ingat filter terakhir)
+- [ ] **2.5** `(F-07)` Preset kompresi (200 KB / 500 KB / 1 MB), ekspor PDF/JPG, enkripsi AES-256 (`@carboneio/pdf-lib`)
+
+## Minggu 3: OCR Lokal, Web Worker, & Rust/WASM (Hari 15–22)
+- [ ] **3.1** `(F-06)` Self-host aset `tesseract.js` v7 (`worker`, `core`, `ind` & `eng` fast) di `public/ocr/`
+- [ ] **3.2** `(F-06)` Antrean OCR 1 halaman di Web Worker + tombol batal + `worker.terminate()` di `finally`
+- [ ] **3.3** `(F-06)` Mode salin teks & Searchable PDF (wajib urutan: redaksi → flatten → OCR → `verify()`)
+- [ ] **3.4** `(F-02)` Opsional: modul Rust → WASM buatan sendiri untuk filter hitam-putih adaptif
+
+## Minggu 4: QA Otomatis, Uji HP, & Rilis (Hari 23–30)
+- [ ] **4.1** `(F-08)` Kartu Privacy Receipt + tombol `navigator.share` + panduan uji DevTools/Mode Pesawat
+- [ ] **4.2** Uji otomatis unit (Vitest) & E2E Zero-Exfiltration (0 byte keluar termasuk saat OCR aktif)
+- [ ] **4.3** Uji keamanan mandiri OWASP (payload XSS di nama file/EXIF, file rusak, decompression bomb, CSP block)
+- [ ] **4.4** Uji nyata di HP bersama 5–10 teman/keluarga, perbaiki bug, rapikan `README.md`, rilis `v1.0.0`
+
+---
+
+## Log Progres Harian (Singkat)
+- **2026-12-30:** Cek versi Node (`v24.21.0`), npm (`11.19.0`), Git (`2.56.1`); inisialisasi Vite `8.4.6` Vanilla TS, Git lokal, instal paket inti & dev, audit dependensi (`crypto-js`, `glob`/`minimatch`, `tesseract.js postinstall`), dan susun 4 dokumen jangkar.
