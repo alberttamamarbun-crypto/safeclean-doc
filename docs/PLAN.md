@@ -2,7 +2,7 @@
 
 ## Status Saat Ini
 - **Fase aktif:** Minggu 1 — Setup & Mesin Scanner
-- **Tugas berikutnya:** 1.4 (F-01) Integrasi `scanic` (deteksi 4 sudut, editor geser manual, putar 90°, tanpa `detector: 'ml'` CDN)
+- **Tugas berikutnya:** 1.5 (F-02) 4 filter dokumen di Canvas + batas dimensi/piksel + simpan halaman sebagai `Blob`
 - **Blocker / Catatan:** `crypto-js@4.2.0` (deprecated), 4 *moderate* dev-only di `vite-plugin-pwa`, dan `postinstall` `tesseract.js` tidak di-approve — seluruhnya sudah dicatat di `docs/SECURITY.md`.
 
 ---
@@ -11,7 +11,7 @@
 - [x] **1.1** Cek versi Node/Git, buat repo, init Vite Vanilla TS + install paket inti (`docs` + `AGENTS.md`)
 - [x] **1.2** Pasang konfigurasi `vite-plugin-pwa`, `public/_headers` + `vercel.json` (CSP ketat), & deploy awal HTTPS (`https://safeclean-doc.vercel.app`)
 - [x] **1.3** `(F-01)` Modul kamera `getUserMedia` + fallback `<input type="file" accept="image/*" capture="environment">`
-- [ ] **1.4** `(F-01)` Integrasi `scanic` (deteksi 4 sudut, editor geser manual, putar 90°, tanpa `detector: 'ml'` CDN)
+- [x] **1.4** `(F-01)` Integrasi `scanic` (deteksi 4 sudut, editor geser manual, putar 90°, tanpa `detector: 'ml'` CDN)
 - [ ] **1.5** `(F-02)` 4 filter dokumen di Canvas + batas dimensi/piksel + simpan halaman sebagai `Blob`
 
 ## Minggu 2: Mesin Privasi & PDF Lengkap (Hari 8–14)
