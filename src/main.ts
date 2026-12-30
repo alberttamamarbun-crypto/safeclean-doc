@@ -4,10 +4,20 @@ import {
   type ImageValidationResult,
   type ValidatedImageInfo,
 } from './core/imageValidation.ts'
+import { applyDocumentFilter } from './core/documentFilter.ts'
 import {
   detectDocumentQuad,
   extractDocumentImage,
 } from './core/documentScan.ts'
+import {
+  DOCUMENT_FILTER_LABELS,
+  type DocumentFilter,
+} from './core/imageFilters.ts'
+import {
+  createDocumentSession,
+  type PageSourceType,
+  type ScannedPage,
+} from './core/session.ts'
 import { createCameraController } from './ui/camera.ts'
 import {
   createCornerEditorController,
@@ -15,6 +25,7 @@ import {
   type CornerEditorController,
 } from './ui/cornerEditor.ts'
 import { createFileInputButton } from './ui/fileUpload.ts'
+import { createFilterPanelController } from './ui/filterPanel.ts'
 import {
   createPreviewController,
   createPreviewMeta,
@@ -109,18 +120,64 @@ const editorHost = createElement('div', 'editor-host')
 const previewActions = createElement('div', 'preview-actions')
 previewActions.hidden = true
 
-const deleteButton = createElement('button', 'button secondary', 'Hapus Pratinjau')
+const editFilterButton = createElement('button', 'button secondary', 'Ubah Filter')
+editFilterButton.type = 'button'
+editFilterButton.hidden = true
+
+const deleteButton = createElement('button', 'button secondary', 'Hapus')
 deleteButton.type = 'button'
 
 const resetButton = createElement('button', 'button danger', 'Reset Sesi')
 resetButton.type = 'button'
 
-previewActions.append(deleteButton, resetButton)
+previewActions.append(editFilterButton, deleteButton, resetButton)
 
 const preview = createPreviewController({
   onInvalid: (message) => {
     previewActions.hidden = true
+    editFilterButton.hidden = true
     setStatus(message, 'error')
+  },
+})
+
+interface SourcePage {
+  blob: Blob
+  name: string
+  info: ValidatedImageInfo
+  sourceType: PageSourceType
+}
+
+interface FilterSource {
+  blob: Blob
+  name: string
+  info: ValidatedImageInfo
+  originalName: string
+  sourceType: PageSourceType
+}
+
+interface FilteredCandidate {
+  blob: Blob
+  info: ValidatedImageInfo
+  filter: DocumentFilter
+}
+
+let validationToken = 0
+let filterToken = 0
+let editor: CornerEditorController | null = null
+let sourcePage: SourcePage | null = null
+let filterSource: FilterSource | null = null
+let filteredCandidate: FilteredCandidate | null = null
+let activeSavedPageId: string | null = null
+let filterBusy = false
+let session = createDocumentSession(createId('session'))
+
+const filterPanel = createFilterPanelController({
+  initialFilter: 'original',
+  onSelect: (filter) => {
+    handleFilterSelect(filter)
+  },
+  onSave: () => {
+    handleSavePage()
   },
 })
 
@@ -130,18 +187,16 @@ const footer = createElement(
   'Zero-Upload: file tidak pernah dikirim ke server dan tidak disimpan permanen.',
 )
 
-main.append(actionsSection, status, editorHost, preview.root, previewActions, footer)
+main.append(
+  actionsSection,
+  status,
+  editorHost,
+  preview.root,
+  filterPanel.root,
+  previewActions,
+  footer,
+)
 app.append(header, main)
-
-interface SourcePage {
-  blob: Blob
-  name: string
-  info: ValidatedImageInfo
-}
-
-let validationToken = 0
-let editor: CornerEditorController | null = null
-let sourcePage: SourcePage | null = null
 
 function setStatus(message: string, kind: 'info' | 'error' | 'success'): void {
   status.textContent = message
@@ -176,9 +231,36 @@ function getErrorMessage(error: unknown, fallback: string): string {
   return fallback
 }
 
+function createId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`
+}
+
+function resetFilterWorkspace(): void {
+  filterToken += 1
+  filterBusy = false
+  filterSource = null
+  filteredCandidate = null
+  activeSavedPageId = null
+  filterPanel.setSelected('original')
+  filterPanel.setProcessing(false)
+  filterPanel.setReady(false)
+  filterPanel.hide()
+  editFilterButton.hidden = true
+}
+
 function showPreview(blob: Blob, name: string, info: ValidatedImageInfo): void {
   preview.setPreview(blob, createPreviewMeta(name, info))
   previewActions.hidden = false
+  editFilterButton.hidden = true
 }
 
 function disposeEditor(): void {
@@ -192,6 +274,128 @@ function createCroppedName(originalName: string): string {
   const dot = originalName.lastIndexOf('.')
   const base = dot > 0 ? originalName.slice(0, dot) : originalName
   return `${base || 'dokumen'}-scan.jpg`
+}
+
+function openFilterPanel(token: number, source: FilterSource): void {
+  if (token !== validationToken) return
+  resetFilterWorkspace()
+  filterSource = source
+  preview.clear()
+  previewActions.hidden = true
+  filterPanel.setSelected('original')
+  filterPanel.show()
+  void runFilter(source, 'original')
+}
+
+function handleFilterSelect(filter: DocumentFilter): void {
+  const source = filterSource
+  if (!source) return
+  filterPanel.setSelected(filter)
+  void runFilter(source, filter)
+}
+
+async function runFilter(
+  source: FilterSource,
+  filter: DocumentFilter,
+): Promise<void> {
+  const token = validationToken
+  const requestToken = ++filterToken
+  filterBusy = true
+  filterPanel.setSelected(filter)
+  filterPanel.setProcessing(true)
+  filterPanel.setReady(false)
+  setStatus(`Menerapkan filter ${DOCUMENT_FILTER_LABELS[filter]}...`, 'info')
+
+  try {
+    const result = await applyDocumentFilter(source.blob, filter)
+
+    if (requestToken !== filterToken || filterSource !== source) return
+    if (token !== validationToken) {
+      filterBusy = false
+      filterPanel.setProcessing(false)
+      filterPanel.setSelected(filteredCandidate?.filter ?? 'original')
+      filterPanel.setReady(filteredCandidate !== null)
+      return
+    }
+
+    filteredCandidate = {
+      blob: result.blob,
+      info: result.info,
+      filter: result.filter,
+    }
+    filterBusy = false
+    const label = DOCUMENT_FILTER_LABELS[result.filter]
+    preview.setPreview(
+      result.blob,
+      createPreviewMeta(`${source.name} · ${label}`, result.info),
+    )
+    filterPanel.setProcessing(false)
+    filterPanel.setReady(true)
+    filterPanel.setSelected(result.filter)
+    setStatus(
+      `Filter ${label} siap (${result.info.width}×${result.info.height} px, ${formatFileSize(result.info.bytes)}). Tekan "Simpan Halaman".`,
+      'success',
+    )
+  } catch (error) {
+    if (requestToken !== filterToken || filterSource !== source) return
+    if (token !== validationToken) {
+      filterBusy = false
+      filterPanel.setProcessing(false)
+      filterPanel.setSelected(filteredCandidate?.filter ?? 'original')
+      filterPanel.setReady(filteredCandidate !== null)
+      return
+    }
+
+    filterBusy = false
+    filterPanel.setProcessing(false)
+    filterPanel.setSelected(filteredCandidate?.filter ?? 'original')
+    filterPanel.setReady(filteredCandidate !== null)
+    setStatus(
+      getErrorMessage(error, 'Filter gagal diterapkan. Coba lagi.'),
+      'error',
+    )
+  }
+}
+
+function handleSavePage(): void {
+  const source = filterSource
+  const candidate = filteredCandidate
+  if (!source || !candidate || filterBusy) return
+
+  const existingId = activeSavedPageId
+  const existingIndex = existingId
+    ? session.pages.findIndex((page) => page.id === existingId)
+    : -1
+  const pageId =
+    existingIndex >= 0 && existingId ? existingId : createId('page')
+  const page: ScannedPage = {
+    id: pageId,
+    sourceType: source.sourceType,
+    originalMeta: { name: source.originalName },
+    blob: candidate.blob,
+    width: candidate.info.width,
+    height: candidate.info.height,
+    rotation: 0,
+    filter: candidate.filter,
+    redactions: [],
+  }
+
+  if (existingIndex >= 0) {
+    session.pages[existingIndex] = page
+  } else {
+    session.pages.push(page)
+  }
+
+  activeSavedPageId = pageId
+  filterPanel.hide()
+  previewActions.hidden = false
+  editFilterButton.hidden = false
+
+  const label = DOCUMENT_FILTER_LABELS[candidate.filter]
+  setStatus(
+    `Halaman disimpan di memori (${session.pages.length} halaman). Filter ${label} · ${candidate.info.width}×${candidate.info.height} px · ${formatFileSize(candidate.info.bytes)}.`,
+    'success',
+  )
 }
 
 function handleCancelEditor(token: number): void {
@@ -231,15 +435,13 @@ async function handleApplyCrop(
 
     disposeEditor()
     sourcePage = null
-    showPreview(
-      extracted.blob,
-      createCroppedName(source.name),
-      extracted.info,
-    )
-    setStatus(
-      `Koreksi sudut selesai (${extracted.info.width}×${extracted.info.height} px).`,
-      'success',
-    )
+    openFilterPanel(token, {
+      blob: extracted.blob,
+      name: createCroppedName(source.name),
+      info: extracted.info,
+      originalName: source.name,
+      sourceType: source.sourceType,
+    })
   } catch (error) {
     if (token !== validationToken || sourcePage !== source) return
     setStatus(
@@ -253,13 +455,15 @@ async function openCornerEditor(
   blob: Blob,
   name: string,
   info: ValidatedImageInfo,
+  sourceType: PageSourceType,
 ): Promise<void> {
   const token = validationToken
   disposeEditor()
+  resetFilterWorkspace()
   preview.clear()
   previewActions.hidden = true
   fallbackPanel.hidden = true
-  sourcePage = { blob, name, info }
+  sourcePage = { blob, name, info, sourceType }
   setStatus('Mendeteksi tepi dokumen...', 'info')
 
   let detection: Awaited<ReturnType<typeof detectDocumentQuad>>
@@ -334,7 +538,7 @@ async function handleFile(file: File): Promise<void> {
     return
   }
 
-  await openCornerEditor(file, file.name, result.info)
+  await openCornerEditor(file, file.name, result.info, 'image')
 }
 
 const camera = createCameraController(video, {
@@ -376,7 +580,7 @@ const camera = createCameraController(video, {
       return
     }
 
-    await openCornerEditor(file, name, result.info)
+    await openCornerEditor(file, name, result.info, 'camera')
   },
   onStop: () => {
     setCameraActive(false)
@@ -422,19 +626,46 @@ cancelButton.addEventListener('click', () => {
   setStatus('Kamera ditutup. Anda bisa memilih file.', 'info')
 })
 
+editFilterButton.addEventListener('click', () => {
+  const candidate = filteredCandidate
+  if (!filterSource || !candidate) return
+  previewActions.hidden = true
+  filterPanel.setSelected(candidate.filter)
+  filterPanel.setProcessing(false)
+  filterPanel.setReady(true)
+  filterPanel.show()
+  setStatus(
+    'Pilih filter lain lalu simpan halaman untuk memperbarui hasil.',
+    'info',
+  )
+})
+
 deleteButton.addEventListener('click', () => {
   validationToken += 1
   disposeEditor()
   sourcePage = null
+  const deletingId = activeSavedPageId
+  if (deletingId) {
+    const index = session.pages.findIndex((page) => page.id === deletingId)
+    if (index >= 0) session.pages.splice(index, 1)
+  }
+  resetFilterWorkspace()
   preview.clear()
   previewActions.hidden = true
-  setStatus('Pratinjau dihapus dari memori.', 'info')
+  setStatus(
+    deletingId
+      ? `Halaman dihapus dari memori. ${session.pages.length} halaman tersisa di sesi.`
+      : 'Pratinjau dihapus dari memori.',
+    'info',
+  )
 })
 
 resetButton.addEventListener('click', () => {
   validationToken += 1
   disposeEditor()
   sourcePage = null
+  resetFilterWorkspace()
+  session = createDocumentSession(createId('session'))
   camera.stop()
   setCameraActive(false)
   preview.clear()
@@ -449,6 +680,9 @@ window.addEventListener(
     validationToken += 1
     disposeEditor()
     sourcePage = null
+    resetFilterWorkspace()
+    session.pages.length = 0
+    filterPanel.destroy()
     camera.dispose()
     preview.dispose()
   },
