@@ -2,7 +2,7 @@
 
 ## Status Saat Ini
 - **Fase aktif:** Minggu 1 — Setup & Mesin Scanner
-- **Tugas berikutnya:** 1.3 (F-01) Modul kamera `getUserMedia` + fallback `<input type="file" accept="image/*" capture="environment">`
+- **Tugas berikutnya:** 1.4 (F-01) Integrasi `scanic` (deteksi 4 sudut, editor geser manual, putar 90°, tanpa `detector: 'ml'` CDN)
 - **Blocker / Catatan:** `crypto-js@4.2.0` (deprecated), 4 *moderate* dev-only di `vite-plugin-pwa`, dan `postinstall` `tesseract.js` tidak di-approve — seluruhnya sudah dicatat di `docs/SECURITY.md`.
 
 ---
@@ -10,7 +10,7 @@
 ## Minggu 1: Pondasi PWA, CSP, & Scanner (Hari 1–7)
 - [x] **1.1** Cek versi Node/Git, buat repo, init Vite Vanilla TS + install paket inti (`docs` + `AGENTS.md`)
 - [x] **1.2** Pasang konfigurasi `vite-plugin-pwa`, `public/_headers` + `vercel.json` (CSP ketat), & deploy awal HTTPS (`https://safeclean-doc.vercel.app`)
-- [ ] **1.3** `(F-01)` Modul kamera `getUserMedia` + fallback `<input type="file" accept="image/*" capture="environment">`
+- [x] **1.3** `(F-01)` Modul kamera `getUserMedia` + fallback `<input type="file" accept="image/*" capture="environment">`
 - [ ] **1.4** `(F-01)` Integrasi `scanic` (deteksi 4 sudut, editor geser manual, putar 90°, tanpa `detector: 'ml'` CDN)
 - [ ] **1.5** `(F-02)` 4 filter dokumen di Canvas + batas dimensi/piksel + simpan halaman sebagai `Blob`
 
@@ -38,3 +38,4 @@
 ## Log Progres Harian (Singkat)
 - **2026-12-30:** Cek versi Node (`v24.21.0`), npm (`11.19.0`), Git (`2.56.1`); inisialisasi Vite `8.4.6` Vanilla TS, Git lokal, instal paket inti & dev, audit dependensi (`crypto-js`, `glob`/`minimatch`, `tesseract.js postinstall`), dan susun 4 dokumen jangkar.
 - **2026-12-30:** Selesai 1.2 — PWA (`generateSW`, `registerType: 'prompt'`), `src/core/session.ts` + 4 unit test Vitest, push ke GitHub (`alberttamamarbun-crypto/safeclean-doc`), tambah `vercel.json`, deploy HTTPS di Vercel (`Alberttama`), dan verifikasi 4 header CSP/keamanan via `curl.exe -I`.
+- **2026-12-30:** Selesai 1.3 — `imageValidation.ts` (allowlist MIME, magic bytes, parser dimensi segmen JPEG/PNG/WebP, batas 15 MiB/8192 px/25 MP), `camera.ts`, `fileUpload.ts`, `preview.ts`, UI mobile-first tanpa `innerHTML`, dan 16 unit test Vitest lulus.
