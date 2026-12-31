@@ -32,6 +32,8 @@ import {
   MAX_SESSION_PAGES,
   MAX_SESSION_TOTAL_BYTES,
   canAddPageToSession,
+  clearPageOcrText,
+  clearSessionOcrText,
   createDocumentSession,
   getSessionTotalBytes,
   isPageLocked,
@@ -41,6 +43,12 @@ import {
   type PageSourceType,
   type ScannedPage,
 } from './core/session.ts'
+import {
+  OCR_ERROR_MESSAGE,
+  createOcrQueue,
+  type OcrLanguage,
+  type OcrProgress,
+} from './core/ocr.ts'
 import {
   PdfImportError,
   importPdfToPages,
@@ -75,6 +83,10 @@ import {
 import { createFileInputButton } from './ui/fileUpload.ts'
 import { createFilterPanelController } from './ui/filterPanel.ts'
 import { createMetadataPanelController } from './ui/metadataPanel.ts'
+import {
+  createOcrPanelController,
+  type OcrPanelController,
+} from './ui/ocrPanel.ts'
 import {
   createPreviewController,
   createPreviewMeta,
@@ -240,6 +252,7 @@ let exportingPdf = false
 let pdfImportAbort: AbortController | null = null
 let exportAbort: AbortController | null = null
 let exportToken = 0
+let ocrRunUiToken = 0
 let sourceBeforeMetadata: MetadataEntry[] = []
 let session = createDocumentSession(createId('session'))
 let pageList: PageListController
@@ -300,6 +313,22 @@ const exportPanel = createExportPanelController({
   },
 })
 
+let ocrPanel: OcrPanelController
+const ocrQueue = createOcrQueue({
+  getSession: () => session,
+  onProgress: (progress: OcrProgress) => {
+    ocrPanel.setProgress(progress)
+  },
+})
+ocrPanel = createOcrPanelController({
+  onRun: (language) => {
+    void handleRunOcr(language)
+  },
+  onCancel: () => {
+    ocrQueue.cancel()
+  },
+})
+
 const footer = createElement(
   'footer',
   'app-footer',
@@ -315,6 +344,7 @@ main.append(
   preview.root,
   filterPanel.root,
   metadataPanel.root,
+  ocrPanel.root,
   previewActions,
   footer,
 )
@@ -377,6 +407,7 @@ function isPageListBusy(): boolean {
 function updatePageListControls(): void {
   pageList.setDisabled(isPageListBusy())
   pageList.setExporting(exportingPdf)
+  ocrPanel.setAvailable(!isPageListBusy() && !ocrQueue.isRunning())
 }
 
 function updateExportPanelContext(): void {
@@ -392,10 +423,95 @@ function updateExportPanelContext(): void {
   })
 }
 
+function getOcrTargetLabel(page: ScannedPage): string {
+  const index = session.pages.findIndex((item) => item.id === page.id)
+  const pageNumber = index >= 0 ? index + 1 : 0
+  const name = page.originalMeta.name?.trim()
+  return name
+    ? `Halaman ${pageNumber || '?'} · ${name}`
+    : `Halaman ${pageNumber || '?'}`
+}
+
+function updateOcrPanelContext(): void {
+  const page = getSelectedPage()
+  ocrPanel.setContext({
+    pageLabel: page ? getOcrTargetLabel(page) : null,
+    ocrCharacterCount:
+      page && typeof page.ocrText === 'string' ? page.ocrText.length : null,
+  })
+  ocrPanel.setAvailable(!isPageListBusy() && !ocrQueue.isRunning())
+}
+
 function syncPageList(): void {
   pageList.update(session.pages, selectedPageId)
   updatePageListControls()
   updateExportPanelContext()
+  updateOcrPanelContext()
+}
+
+async function handleRunOcr(language: OcrLanguage): Promise<void> {
+  if (ocrQueue.isRunning()) return
+  if (isPageListBusy()) {
+    setStatus('Selesaikan proses lain sebelum menjalankan OCR.', 'info')
+    return
+  }
+  const page = getSelectedPage()
+  if (!page) return
+
+  const runToken = ++ocrRunUiToken
+  ocrPanel.startRunning(getOcrTargetLabel(page))
+  ocrPanel.setAvailable(false)
+
+  const result = await ocrQueue.run(page, language)
+
+  if (runToken !== ocrRunUiToken) {
+    ocrPanel.setAvailable(!isPageListBusy() && !ocrQueue.isRunning())
+    return
+  }
+
+  if (result.status === 'success') {
+    ocrPanel.finishRun(
+      `OCR selesai. Teks OCR tersimpan: ${result.characters} karakter.`,
+      'success',
+    )
+    updateOcrPanelContext()
+    setStatus(
+      `OCR selesai. Teks OCR tersimpan di memori (${result.characters} karakter).`,
+      'success',
+    )
+    return
+  }
+
+  if (result.status === 'cancelled') {
+    ocrPanel.finishRun(
+      'OCR dibatalkan. Tidak ada teks yang disimpan.',
+      'info',
+    )
+    ocrPanel.setAvailable(!isPageListBusy() && !ocrQueue.isRunning())
+    return
+  }
+
+  if (result.status === 'stale') {
+    ocrPanel.finishRun(
+      'Hasil OCR basi diabaikan karena halaman berubah.',
+      'info',
+    )
+    ocrPanel.setAvailable(!isPageListBusy() && !ocrQueue.isRunning())
+    return
+  }
+
+  if (result.status === 'busy') {
+    ocrPanel.finishRun(
+      'OCR sedang berjalan. Tunggu atau batalkan proses sebelumnya.',
+      'info',
+    )
+    ocrPanel.setAvailable(!isPageListBusy() && !ocrQueue.isRunning())
+    return
+  }
+
+  ocrPanel.finishRun(OCR_ERROR_MESSAGE, 'error')
+  ocrPanel.setAvailable(!isPageListBusy() && !ocrQueue.isRunning())
+  setStatus(OCR_ERROR_MESSAGE, 'error')
 }
 
 function openExportPanel(): void {
@@ -538,7 +654,9 @@ function handleDeletePage(pageId: string): void {
   const wasSelected = selectedPageId === pageId || activeSavedPageId === pageId
   validationToken += 1
   exportToken += 1
-  removePageFromSession(session, pageId)
+  ocrQueue.cancelPage(pageId)
+  const removedPage = removePageFromSession(session, pageId)
+  if (removedPage) clearPageOcrText(removedPage)
   session.watermarkConfig = null
 
   if (wasSelected) {
@@ -967,6 +1085,11 @@ function handleSavePage(): boolean {
   }
 
   if (existingIndex >= 0) {
+    const existingPage = session.pages[existingIndex]
+    if (existingPage) {
+      ocrQueue.cancelPage(existingPage.id)
+      clearPageOcrText(existingPage)
+    }
     session.pages[existingIndex] = page
   } else {
     session.pages.push(page)
@@ -1324,6 +1447,10 @@ async function handleApplyRedaction(
     filteredCandidate = committedCandidate
     sourceBeforeMetadata = []
     if (existingIndex >= 0) {
+      if (existingPage) {
+        ocrQueue.cancelPage(existingPage.id)
+        clearPageOcrText(existingPage)
+      }
       session.pages[existingIndex] = page
     } else {
       session.pages.push(page)
@@ -1604,11 +1731,12 @@ async function handleApplyWatermark(
       )
     }
 
+    ocrQueue.cancelPage(page.id)
+    clearPageOcrText(page)
     page.blob = watermarked.blob
     page.width = watermarked.info.width
     page.height = watermarked.info.height
     page.watermarkApplied = true
-    delete page.ocrText
 
     filteredCandidate = {
       blob: watermarked.blob,
@@ -2221,6 +2349,10 @@ deleteButton.addEventListener('click', () => {
 function resetWholeSession(): void {
   validationToken += 1
   exportToken += 1
+  ocrRunUiToken += 1
+  ocrQueue.cancel()
+  clearSessionOcrText(session)
+  ocrPanel.reset()
   pdfImportAbort?.abort()
   pdfImportAbort = null
   exportAbort?.abort()
@@ -2247,6 +2379,7 @@ function resetWholeSession(): void {
   pageList.update([], null)
   updatePageListControls()
   updateExportPanelContext()
+  updateOcrPanelContext()
 }
 
 resetButton.addEventListener('click', () => {
@@ -2259,6 +2392,9 @@ window.addEventListener(
   () => {
     validationToken += 1
     exportToken += 1
+    ocrRunUiToken += 1
+    ocrQueue.cancel()
+    clearSessionOcrText(session)
     pdfImportAbort?.abort()
     pdfImportAbort = null
     exportAbort?.abort()
@@ -2276,6 +2412,7 @@ window.addEventListener(
     exportPanel.destroy()
     filterPanel.destroy()
     metadataPanel.destroy()
+    ocrPanel.destroy()
     camera.dispose()
     preview.dispose()
   },

@@ -125,3 +125,13 @@ export function removePageFromSession(
   const [removed] = session.pages.splice(index, 1)
   return removed ?? null
 }
+
+export function clearPageOcrText(page: ScannedPage): void {
+  delete page.ocrText
+}
+
+export function clearSessionOcrText(session: DocumentSession): void {
+  for (const page of session.pages) {
+    clearPageOcrText(page)
+  }
+}
