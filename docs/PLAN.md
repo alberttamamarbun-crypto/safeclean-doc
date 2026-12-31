@@ -2,7 +2,7 @@
 
 ## Status Saat Ini
 - **Fase aktif:** Minggu 2 — Mesin Privasi & PDF Lengkap
-- **Tugas berikutnya:** 2.1 (F-03) Metadata Inspector & Stripper (`exifr` + info PDF) dengan ringkasan sebelum/sesudah
+2.2 (F-04) Manual Redaction (sensor kotak/coretan permanen dengan rasterisasi ulang)
 - **Blocker / Catatan:** `crypto-js@4.2.0` (deprecated), 4 *moderate* dev-only di `vite-plugin-pwa`, dan `postinstall` `tesseract.js` tidak di-approve — seluruhnya sudah dicatat di `docs/SECURITY.md`.
 
 ---
@@ -14,7 +14,7 @@
 - [x] **1.4** `(F-01)` Integrasi `scanic` (deteksi 4 sudut, editor geser manual, putar 90°, tanpa `detector: 'ml'` CDN)
 - [x] **1.5** `(F-02)` 4 filter dokumen di Canvas + batas dimensi/piksel + simpan halaman sebagai `Blob`
 ## Minggu 2: Mesin Privasi & PDF Lengkap (Hari 8–14)
-- [ ] **2.1** `(F-03)` Metadata Inspector & Stripper (`exifr` + info PDF) dengan ringkasan sebelum/sesudah
+- [x] **2.1** `(F-03)` Metadata Inspector & Stripper (`exifr` + info PDF) dengan ringkasan sebelum/sesudah
 - [ ] **2.2** `(F-04)` True Redaction di Canvas (flatten piksel permanen) + `verify()` via `pdfjs-dist` = 0 teks
 - [ ] **2.3** `(F-05)` Smart Watermark miring dinamis (tujuan, tanggal otomatis, transparansi)
 - [ ] **2.4** `(F-02)` Kelola multi-halaman (gabung PDF lama + foto baru, urutkan, hapus, ingat filter terakhir)
@@ -40,3 +40,4 @@
 - **2026-12-30:** Selesai 1.3 — `imageValidation.ts` (allowlist MIME, magic bytes, parser dimensi segmen JPEG/PNG/WebP, batas 15 MiB/8192 px/25 MP), `camera.ts`, `fileUpload.ts`, `preview.ts`, UI mobile-first tanpa `innerHTML`, dan 16 unit test Vitest lulus.
 - **2026-12-30:** Selesai 1.4 — `quadGeometry.ts`, `documentScan.ts` (`scanic` mode `classical`, tanpa ML/CDN), `cornerEditor.ts` (Pointer Events + SVG aman), 27 unit test Vitest lulus, dan build sukses.
 - **2026-12-30:** Selesai 1.5 — `imageFilters.ts` (4 filter + BW adaptif Bradley-Roth), `documentFilter.ts`, `filterPanel.ts`, simpan `ScannedPage` ke memori, 38 test Vitest lulus, build 423.12 KiB. **Minggu 1 selesai.**
+- **2026-12-31:** Selesai 2.1 — `metadataSummary.ts`, `imageMetadata.ts`, `pdfMetadata.ts`, `metadataPanel.ts`, 57 test Vitest lulus, audit tanpa `innerHTML`, build sukses (14 entri precache / 509.06 KiB).
