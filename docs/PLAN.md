@@ -1,8 +1,8 @@
 # Progress & Plan — SafeClean (PrivasiDoc) v1.0
 
 ## Status Saat Ini
-- **Fase aktif:** Minggu 2 — Mesin Privasi & PDF Lengkap
-- [x] **2.5** Preset kompresi (200KB/500KB/1MB), ekspor JPG, dan enkripsi AES-256
+**Fase aktif:** Minggu 3 — OCR Lokal & Searchable PDF
+- **Tugas berikutnya:** 3.2 `(F-06)` Antrean OCR 1 halaman di Web Worker + tombol batal + `worker.terminate()` di `finally`
 - **Blocker / Catatan:** `crypto-js@4.2.0` (deprecated), 4 *moderate* dev-only di `vite-plugin-pwa`, dan `postinstall` `tesseract.js` tidak di-approve — seluruhnya sudah dicatat di `docs/SECURITY.md`.
 
 ---
@@ -21,7 +21,7 @@
 - [x] **2.5** Preset kompresi (200KB/500KB/1MB), ekspor JPG, dan enkripsi AES-256
 
 ## Minggu 3: OCR Lokal, Web Worker, & Rust/WASM (Hari 15–22)
-- [ ] **3.1** `(F-06)` Self-host aset `tesseract.js` v7 (`worker`, `core`, `ind` & `eng` fast) di `public/ocr/`
+- [x] **3.1** `(F-06)` Self-host aset `tesseract.js` v7 (`worker`, `core`, `ind` & `eng` fast) di `public/ocr/`
 - [ ] **3.2** `(F-06)` Antrean OCR 1 halaman di Web Worker + tombol batal + `worker.terminate()` di `finally`
 - [ ] **3.3** `(F-06)` Mode salin teks & Searchable PDF (wajib urutan: redaksi → flatten → OCR → `verify()`)
 - [ ] **3.4** `(F-02)` Opsional: modul Rust → WASM buatan sendiri untuk filter hitam-putih adaptif
@@ -45,3 +45,4 @@
 - **2026-12-31:** Selesai 2.3 — `watermark.ts`, `documentWatermark.ts`, `watermarkPanel.ts`, 102 test Vitest lulus, audit tanpa API HTML terlarang (22 file TS), build sukses (14 entri precache / 543.65 KiB).
 - **2026-12-31:** Selesai 2.4 — UI multi-halaman, impor PDF lokal (worker `pdfjs-dist` `.js` lokal), lock per halaman, ingat filter terakhir, ekspor PDF lossless + verifikasi metadata bersih, 123 test Vitest lulus, audit bersih, build sukses (19 entri precache / 2.827,33 KiB).
 - **2026-12-31:** Selesai 2.5 — `compression.ts`, `jpgExport.ts`, `pdfEncryption.ts` (AES-256 V5/R6 native `@carboneio/pdf-lib`), `exportFilename.ts`, `exportLimits.ts`, `exportPanel.ts`, 153 test Vitest lulus, audit bersih, build sukses (19 entri precache / 2850.29 KiB).
+- **2026-12-31:** Selesai 3.1 — self-host 5 aset `tesseract.js` v7.0.0 (`worker.min.js`, `tesseract-core-lstm.js/.wasm`, `eng/ind.traineddata.gz` dari `tessdata_fast` commit `8816944`), `public/ocr/README.md`, `ocrAssets.test.ts`, Opsi A `vite.config.ts` (`gz` + 4 MiB), 159 test Vitest lulus, build sukses (24 entri precache / 8.343,89 KiB).
