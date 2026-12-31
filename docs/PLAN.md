@@ -2,7 +2,7 @@
 
 ## Status Saat Ini
 - **Fase aktif:** Minggu 2 — Mesin Privasi & PDF Lengkap
-- **Tugas berikutnya:** 2.5 Preset kompresi (200KB/500KB/1MB), ekspor JPG, dan enkripsi AES-256
+- [x] **2.5** Preset kompresi (200KB/500KB/1MB), ekspor JPG, dan enkripsi AES-256
 - **Blocker / Catatan:** `crypto-js@4.2.0` (deprecated), 4 *moderate* dev-only di `vite-plugin-pwa`, dan `postinstall` `tesseract.js` tidak di-approve — seluruhnya sudah dicatat di `docs/SECURITY.md`.
 
 ---
@@ -18,7 +18,7 @@
 - [x] **2.2** `(F-04)` Manual Redaction (sensor kotak/coretan permanen dengan rasterisasi ulang)
 - [x] **2.3** `(F-05)` Watermark
 - [x] **2.4** Kelola multi-halaman (gabung PDF lama + foto baru, urutkan, hapus, ingat filter terakhir) & ekspor PDF gabungan
-- [ ] **2.5** `(F-07)` Preset kompresi (200 KB / 500 KB / 1 MB), ekspor PDF/JPG, enkripsi AES-256 (`@carboneio/pdf-lib`)
+- [x] **2.5** Preset kompresi (200KB/500KB/1MB), ekspor JPG, dan enkripsi AES-256
 
 ## Minggu 3: OCR Lokal, Web Worker, & Rust/WASM (Hari 15–22)
 - [ ] **3.1** `(F-06)` Self-host aset `tesseract.js` v7 (`worker`, `core`, `ind` & `eng` fast) di `public/ocr/`
@@ -44,3 +44,4 @@
 - **2026-12-31:** Selesai 2.2 — `redaction.ts`, `documentRedaction.ts`, `redactionEditor.ts`, 78 test Vitest lulus, audit tanpa API HTML terlarang, build sukses (14 entri precache / 524.61 KiB).
 - **2026-12-31:** Selesai 2.3 — `watermark.ts`, `documentWatermark.ts`, `watermarkPanel.ts`, 102 test Vitest lulus, audit tanpa API HTML terlarang (22 file TS), build sukses (14 entri precache / 543.65 KiB).
 - **2026-12-31:** Selesai 2.4 — UI multi-halaman, impor PDF lokal (worker `pdfjs-dist` `.js` lokal), lock per halaman, ingat filter terakhir, ekspor PDF lossless + verifikasi metadata bersih, 123 test Vitest lulus, audit bersih, build sukses (19 entri precache / 2.827,33 KiB).
+- **2026-12-31:** Selesai 2.5 — `compression.ts`, `jpgExport.ts`, `pdfEncryption.ts` (AES-256 V5/R6 native `@carboneio/pdf-lib`), `exportFilename.ts`, `exportLimits.ts`, `exportPanel.ts`, 153 test Vitest lulus, audit bersih, build sukses (19 entri precache / 2850.29 KiB).
