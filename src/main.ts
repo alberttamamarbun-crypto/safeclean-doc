@@ -14,6 +14,14 @@ import {
   type DocumentFilter,
 } from './core/imageFilters.ts'
 import {
+  inspectImageMetadata,
+  stripImageMetadata,
+} from './core/imageMetadata.ts'
+import {
+  buildMetadataComparison,
+  type MetadataEntry,
+} from './core/metadataSummary.ts'
+import {
   createDocumentSession,
   type PageSourceType,
   type ScannedPage,
@@ -26,6 +34,7 @@ import {
 } from './ui/cornerEditor.ts'
 import { createFileInputButton } from './ui/fileUpload.ts'
 import { createFilterPanelController } from './ui/filterPanel.ts'
+import { createMetadataPanelController } from './ui/metadataPanel.ts'
 import {
   createPreviewController,
   createPreviewMeta,
@@ -163,12 +172,15 @@ interface FilteredCandidate {
 
 let validationToken = 0
 let filterToken = 0
+let metadataReportToken = 0
 let editor: CornerEditorController | null = null
 let sourcePage: SourcePage | null = null
 let filterSource: FilterSource | null = null
 let filteredCandidate: FilteredCandidate | null = null
 let activeSavedPageId: string | null = null
 let filterBusy = false
+let metadataBusy = false
+let sourceBeforeMetadata: MetadataEntry[] = []
 let session = createDocumentSession(createId('session'))
 
 const filterPanel = createFilterPanelController({
@@ -178,6 +190,12 @@ const filterPanel = createFilterPanelController({
   },
   onSave: () => {
     handleSavePage()
+  },
+})
+
+const metadataPanel = createMetadataPanelController({
+  onStrip: () => {
+    void handleStripMetadata()
   },
 })
 
@@ -193,6 +211,7 @@ main.append(
   editorHost,
   preview.root,
   filterPanel.root,
+  metadataPanel.root,
   previewActions,
   footer,
 )
@@ -246,7 +265,9 @@ function formatFileSize(bytes: number): string {
 
 function resetFilterWorkspace(): void {
   filterToken += 1
+  metadataReportToken += 1
   filterBusy = false
+  metadataBusy = false
   filterSource = null
   filteredCandidate = null
   activeSavedPageId = null
@@ -254,7 +275,136 @@ function resetFilterWorkspace(): void {
   filterPanel.setProcessing(false)
   filterPanel.setReady(false)
   filterPanel.hide()
+  metadataPanel.setProcessing(false)
+  metadataPanel.hide()
   editFilterButton.hidden = true
+}
+
+function buildOriginalMeta(
+  entries: MetadataEntry[],
+  name: string,
+): Record<string, string> {
+  const meta = Object.create(null) as Record<string, string>
+  meta.name = name
+  for (const entry of entries) {
+    meta[entry.id] = entry.value
+  }
+  return meta
+}
+
+async function refreshMetadataReport(
+  token: number,
+  requestToken: number,
+  candidateBlob: Blob,
+): Promise<void> {
+  const reportToken = ++metadataReportToken
+  try {
+    const afterEntries = await inspectImageMetadata(candidateBlob)
+    if (
+      token !== validationToken ||
+      requestToken !== filterToken ||
+      reportToken !== metadataReportToken
+    ) {
+      return
+    }
+    const comparison = buildMetadataComparison(
+      'image',
+      sourceBeforeMetadata,
+      afterEntries,
+    )
+    metadataPanel.showComparison(comparison)
+  } catch {
+    if (
+      token !== validationToken ||
+      requestToken !== filterToken ||
+      reportToken !== metadataReportToken
+    ) {
+      return
+    }
+    metadataPanel.showError('Metadata hasil tidak dapat diperiksa.')
+  }
+}
+
+async function handleStripMetadata(): Promise<void> {
+  const source = filterSource
+  const candidate = filteredCandidate
+  if (!source || !candidate || filterBusy || metadataBusy) return
+
+  const token = validationToken
+  const requestToken = filterToken
+  metadataBusy = true
+  filterBusy = true
+  metadataPanel.setProcessing(true)
+  filterPanel.setProcessing(true)
+  filterPanel.setReady(false)
+  setStatus('Menghapus metadata gambar...', 'info')
+
+  try {
+    const stripped = await stripImageMetadata(candidate.blob)
+    if (
+      token !== validationToken ||
+      requestToken !== filterToken ||
+      filterSource !== source
+    ) {
+      return
+    }
+
+    filteredCandidate = {
+      blob: stripped.blob,
+      info: stripped.info,
+      filter: candidate.filter,
+    }
+    const label = DOCUMENT_FILTER_LABELS[candidate.filter]
+    preview.setPreview(
+      stripped.blob,
+      createPreviewMeta(`${source.name} · ${label}`, stripped.info),
+    )
+
+    const afterEntries = await inspectImageMetadata(stripped.blob)
+    if (
+      token !== validationToken ||
+      requestToken !== filterToken ||
+      filterSource !== source
+    ) {
+      return
+    }
+
+    const comparison = buildMetadataComparison(
+      'image',
+      sourceBeforeMetadata,
+      afterEntries,
+    )
+    metadataPanel.showComparison(comparison)
+    setStatus(
+      comparison.verified
+        ? `Metadata gambar dihapus. ${comparison.summary}`
+        : `Metadata gambar diproses, tetapi masih ada yang tersisa. ${comparison.summary}`,
+      comparison.verified ? 'success' : 'error',
+    )
+  } catch (error) {
+    if (
+      token !== validationToken ||
+      requestToken !== filterToken ||
+      filterSource !== source
+    ) {
+      return
+    }
+    const message = getErrorMessage(error, 'Metadata gambar gagal dihapus.')
+    metadataPanel.showError(message)
+    setStatus(message, 'error')
+  } finally {
+    metadataBusy = false
+    if (
+      token === validationToken &&
+      requestToken === filterToken &&
+      filterSource === source
+    ) {
+      filterBusy = false
+      filterPanel.setProcessing(false)
+      filterPanel.setReady(true)
+      metadataPanel.setProcessing(false)
+    }
+  }
 }
 
 function showPreview(blob: Blob, name: string, info: ValidatedImageInfo): void {
@@ -336,6 +486,7 @@ async function runFilter(
       `Filter ${label} siap (${result.info.width}×${result.info.height} px, ${formatFileSize(result.info.bytes)}). Tekan "Simpan Halaman".`,
       'success',
     )
+    void refreshMetadataReport(token, requestToken, result.blob)
   } catch (error) {
     if (requestToken !== filterToken || filterSource !== source) return
     if (token !== validationToken) {
@@ -347,9 +498,11 @@ async function runFilter(
     }
 
     filterBusy = false
+    metadataReportToken += 1
     filterPanel.setProcessing(false)
     filterPanel.setSelected(filteredCandidate?.filter ?? 'original')
     filterPanel.setReady(filteredCandidate !== null)
+    metadataPanel.hide()
     setStatus(
       getErrorMessage(error, 'Filter gagal diterapkan. Coba lagi.'),
       'error',
@@ -371,7 +524,10 @@ function handleSavePage(): void {
   const page: ScannedPage = {
     id: pageId,
     sourceType: source.sourceType,
-    originalMeta: { name: source.originalName },
+    originalMeta: buildOriginalMeta(
+      sourceBeforeMetadata,
+      source.originalName,
+    ),
     blob: candidate.blob,
     width: candidate.info.width,
     height: candidate.info.height,
@@ -538,6 +694,15 @@ async function handleFile(file: File): Promise<void> {
     return
   }
 
+  let beforeEntries: MetadataEntry[] = []
+  try {
+    beforeEntries = await inspectImageMetadata(file)
+  } catch {
+    beforeEntries = []
+  }
+
+  if (token !== validationToken) return
+  sourceBeforeMetadata = beforeEntries
   await openCornerEditor(file, file.name, result.info, 'image')
 }
 
@@ -580,6 +745,15 @@ const camera = createCameraController(video, {
       return
     }
 
+    let beforeEntries: MetadataEntry[] = []
+    try {
+      beforeEntries = await inspectImageMetadata(file)
+    } catch {
+      beforeEntries = []
+    }
+
+    if (token !== validationToken) return
+    sourceBeforeMetadata = beforeEntries
     await openCornerEditor(file, name, result.info, 'camera')
   },
   onStop: () => {
@@ -644,6 +818,7 @@ deleteButton.addEventListener('click', () => {
   validationToken += 1
   disposeEditor()
   sourcePage = null
+  sourceBeforeMetadata = []
   const deletingId = activeSavedPageId
   if (deletingId) {
     const index = session.pages.findIndex((page) => page.id === deletingId)
@@ -664,6 +839,7 @@ resetButton.addEventListener('click', () => {
   validationToken += 1
   disposeEditor()
   sourcePage = null
+  sourceBeforeMetadata = []
   resetFilterWorkspace()
   session = createDocumentSession(createId('session'))
   camera.stop()
@@ -680,9 +856,11 @@ window.addEventListener(
     validationToken += 1
     disposeEditor()
     sourcePage = null
+    sourceBeforeMetadata = []
     resetFilterWorkspace()
     session.pages.length = 0
     filterPanel.destroy()
+    metadataPanel.destroy()
     camera.dispose()
     preview.dispose()
   },
