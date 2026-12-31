@@ -317,6 +317,104 @@ button {
   flex: 1 1 auto;
 }
 
+.redaction-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.redaction-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.redaction-stage-shell {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 8px;
+  overflow: hidden;
+}
+
+.redaction-stage {
+  position: relative;
+  flex: 0 0 auto;
+  margin: 0 auto;
+  background: #fff;
+  border-radius: 6px;
+  box-shadow: 0 0 0 1px var(--border);
+  line-height: 0;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.redaction-image {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
+}
+
+.redaction-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.redaction-regions {
+  pointer-events: none;
+}
+
+.redaction-box {
+  fill: #000;
+  stroke: #fff;
+  stroke-width: 2;
+  pointer-events: none;
+}
+
+.redaction-box-draft {
+  fill: rgba(0, 0, 0, 0.72);
+  stroke: var(--primary);
+  stroke-width: 2;
+  stroke-dasharray: 6 4;
+}
+
+.redaction-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: center;
+}
+
+.redaction-toolbar .button {
+  flex: 1 1 auto;
+}
+
+.redaction-toolbar .redaction-apply {
+  order: 10;
+  flex: 1 1 100%;
+}
+
+.redaction-feedback {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+
 .filter-panel {
   display: flex;
   flex-direction: column;

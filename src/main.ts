@@ -5,10 +5,12 @@ import {
   type ValidatedImageInfo,
 } from './core/imageValidation.ts'
 import { applyDocumentFilter } from './core/documentFilter.ts'
+import { applyRedactionsToBlob } from './core/documentRedaction.ts'
 import {
   detectDocumentQuad,
   extractDocumentImage,
 } from './core/documentScan.ts'
+import type { RedactionRegion } from './core/redaction.ts'
 import {
   DOCUMENT_FILTER_LABELS,
   type DocumentFilter,
@@ -39,6 +41,10 @@ import {
   createPreviewController,
   createPreviewMeta,
 } from './ui/preview.ts'
+import {
+  createRedactionEditorController,
+  type RedactionEditorController,
+} from './ui/redactionEditor.ts'
 
 const app = document.querySelector<HTMLDivElement>('#app')
 if (!app) {
@@ -173,13 +179,17 @@ interface FilteredCandidate {
 let validationToken = 0
 let filterToken = 0
 let metadataReportToken = 0
+let redactionToken = 0
 let editor: CornerEditorController | null = null
+let redactionEditor: RedactionEditorController | null = null
 let sourcePage: SourcePage | null = null
 let filterSource: FilterSource | null = null
 let filteredCandidate: FilteredCandidate | null = null
 let activeSavedPageId: string | null = null
 let filterBusy = false
 let metadataBusy = false
+let redactionBusy = false
+let permanentRedactionApplied = false
 let sourceBeforeMetadata: MetadataEntry[] = []
 let session = createDocumentSession(createId('session'))
 
@@ -189,7 +199,7 @@ const filterPanel = createFilterPanelController({
     handleFilterSelect(filter)
   },
   onSave: () => {
-    handleSavePage()
+    void openRedactionEditor()
   },
 })
 
@@ -263,11 +273,23 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`
 }
 
+function disposeRedactionEditor(): void {
+  const current = redactionEditor
+  redactionEditor = null
+  redactionToken += 1
+  current?.destroy()
+  editorHost.replaceChildren()
+}
+
 function resetFilterWorkspace(): void {
   filterToken += 1
   metadataReportToken += 1
+  redactionToken += 1
   filterBusy = false
   metadataBusy = false
+  redactionBusy = false
+  permanentRedactionApplied = false
+  disposeRedactionEditor()
   filterSource = null
   filteredCandidate = null
   activeSavedPageId = null
@@ -328,7 +350,17 @@ async function refreshMetadataReport(
 async function handleStripMetadata(): Promise<void> {
   const source = filterSource
   const candidate = filteredCandidate
-  if (!source || !candidate || filterBusy || metadataBusy) return
+  if (
+    !source ||
+    !candidate ||
+    filterBusy ||
+    metadataBusy ||
+    redactionBusy ||
+    redactionEditor ||
+    permanentRedactionApplied
+  ) {
+    return
+  }
 
   const token = validationToken
   const requestToken = filterToken
@@ -439,7 +471,14 @@ function openFilterPanel(token: number, source: FilterSource): void {
 
 function handleFilterSelect(filter: DocumentFilter): void {
   const source = filterSource
-  if (!source) return
+  if (
+    !source ||
+    permanentRedactionApplied ||
+    redactionBusy ||
+    redactionEditor
+  ) {
+    return
+  }
   filterPanel.setSelected(filter)
   void runFilter(source, filter)
 }
@@ -513,7 +552,16 @@ async function runFilter(
 function handleSavePage(): void {
   const source = filterSource
   const candidate = filteredCandidate
-  if (!source || !candidate || filterBusy) return
+  if (
+    !source ||
+    !candidate ||
+    filterBusy ||
+    redactionBusy ||
+    redactionEditor ||
+    permanentRedactionApplied
+  ) {
+    return
+  }
 
   const existingId = activeSavedPageId
   const existingIndex = existingId
@@ -552,6 +600,348 @@ function handleSavePage(): void {
     `Halaman disimpan di memori (${session.pages.length} halaman). Filter ${label} · ${candidate.info.width}×${candidate.info.height} px · ${formatFileSize(candidate.info.bytes)}.`,
     'success',
   )
+}
+
+async function openRedactionEditor(): Promise<void> {
+  const source = filterSource
+  const candidate = filteredCandidate
+  if (
+    !source ||
+    !candidate ||
+    filterBusy ||
+    metadataBusy ||
+    redactionBusy ||
+    redactionEditor ||
+    permanentRedactionApplied
+  ) {
+    return
+  }
+
+  const token = validationToken
+  const requestToken = filterToken
+  const editorToken = ++redactionToken
+  disposeEditor()
+  redactionBusy = true
+  filterPanel.setProcessing(false)
+  filterPanel.hide()
+  previewActions.hidden = true
+  setStatus('Menyiapkan editor sensor...', 'info')
+
+  let controller: RedactionEditorController
+  try {
+    controller = await createRedactionEditorController({
+      blob: candidate.blob,
+      onApply: (regions) =>
+        handleApplyRedaction(
+          token,
+          requestToken,
+          editorToken,
+          source,
+          candidate,
+          regions,
+        ),
+      onSkip: () => {
+        handleSkipRedaction(
+          token,
+          requestToken,
+          editorToken,
+          source,
+          candidate,
+        )
+      },
+      onCancel: () => {
+        handleCancelRedaction(
+          token,
+          requestToken,
+          editorToken,
+          source,
+          candidate,
+        )
+      },
+    })
+  } catch (error) {
+    if (
+      token !== validationToken ||
+      requestToken !== filterToken ||
+      editorToken !== redactionToken
+    ) {
+      if (
+        editorToken === redactionToken &&
+        filterSource === source &&
+        filteredCandidate === candidate &&
+        redactionEditor === null
+      ) {
+        redactionBusy = false
+        filterPanel.setProcessing(false)
+        filterPanel.setReady(true)
+        filterPanel.show()
+      }
+      return
+    }
+    redactionBusy = false
+    filterPanel.setProcessing(false)
+    filterPanel.setReady(true)
+    filterPanel.show()
+    setStatus(
+      getErrorMessage(error, 'Editor sensor gagal dibuka. Coba lagi.'),
+      'error',
+    )
+    return
+  }
+
+  if (
+    token !== validationToken ||
+    requestToken !== filterToken ||
+    editorToken !== redactionToken ||
+    filterSource !== source ||
+    filteredCandidate !== candidate
+  ) {
+    controller.destroy()
+    if (
+      editorToken === redactionToken &&
+      filterSource === source &&
+      filteredCandidate === candidate &&
+      redactionEditor === null
+    ) {
+      redactionBusy = false
+      filterPanel.setProcessing(false)
+      filterPanel.setReady(true)
+      filterPanel.show()
+    }
+    return
+  }
+
+  redactionEditor = controller
+  redactionBusy = false
+  editorHost.append(controller.root)
+  filterPanel.setProcessing(false)
+  filterPanel.setReady(true)
+  filterPanel.hide()
+  preview.clear()
+  previewActions.hidden = true
+  editFilterButton.hidden = true
+  metadataPanel.setProcessing(false)
+  metadataPanel.hide()
+  setStatus(
+    'Tandai area sensitif pada gambar, lalu terapkan sensor permanen.',
+    'info',
+  )
+}
+
+function handleCancelRedaction(
+  token: number,
+  requestToken: number,
+  editorToken: number,
+  source: FilterSource,
+  candidate: FilteredCandidate,
+): void {
+  if (
+    token !== validationToken ||
+    requestToken !== filterToken ||
+    editorToken !== redactionToken ||
+    redactionBusy ||
+    redactionEditor === null ||
+    filterSource !== source ||
+    filteredCandidate !== candidate
+  ) {
+    return
+  }
+
+  disposeRedactionEditor()
+  filterPanel.setProcessing(false)
+  filterPanel.setReady(true)
+  filterPanel.show()
+  preview.setPreview(
+    candidate.blob,
+    createPreviewMeta(
+      `${source.name} · ${DOCUMENT_FILTER_LABELS[candidate.filter]}`,
+      candidate.info,
+    ),
+  )
+  previewActions.hidden = true
+  editFilterButton.hidden = true
+  setStatus(
+    'Sensor dibatalkan. Area sensitif tidak diubah.',
+    'info',
+  )
+  void refreshMetadataReport(token, requestToken, candidate.blob)
+}
+
+function handleSkipRedaction(
+  token: number,
+  requestToken: number,
+  editorToken: number,
+  source: FilterSource,
+  candidate: FilteredCandidate,
+): void {
+  if (
+    token !== validationToken ||
+    requestToken !== filterToken ||
+    editorToken !== redactionToken ||
+    redactionBusy ||
+    redactionEditor === null ||
+    filterSource !== source ||
+    filteredCandidate !== candidate
+  ) {
+    return
+  }
+
+  disposeRedactionEditor()
+  filterPanel.setProcessing(false)
+  filterPanel.setReady(true)
+  preview.setPreview(
+    candidate.blob,
+    createPreviewMeta(
+      `${source.name} · ${DOCUMENT_FILTER_LABELS[candidate.filter]}`,
+      candidate.info,
+    ),
+  )
+  handleSavePage()
+  setStatus(
+    'Sensor dilewati. Halaman disimpan tanpa redaksi.',
+    'success',
+  )
+  void refreshMetadataReport(token, requestToken, candidate.blob)
+}
+
+async function handleApplyRedaction(
+  token: number,
+  requestToken: number,
+  editorToken: number,
+  source: FilterSource,
+  candidate: FilteredCandidate,
+  regions: RedactionRegion[],
+): Promise<void> {
+  if (
+    token !== validationToken ||
+    requestToken !== filterToken ||
+    editorToken !== redactionToken ||
+    redactionBusy ||
+    redactionEditor === null ||
+    filterSource !== source ||
+    filteredCandidate !== candidate
+  ) {
+    return
+  }
+
+  redactionBusy = true
+  filterBusy = true
+  setStatus('Menerapkan sensor permanen...', 'info')
+
+  try {
+    const redacted = await applyRedactionsToBlob(candidate.blob, regions)
+    if (
+      token !== validationToken ||
+      requestToken !== filterToken ||
+      editorToken !== redactionToken ||
+      filterSource !== source ||
+      filteredCandidate !== candidate
+    ) {
+      return
+    }
+
+    const afterEntries = await inspectImageMetadata(redacted.blob)
+    if (
+      token !== validationToken ||
+      requestToken !== filterToken ||
+      editorToken !== redactionToken ||
+      filterSource !== source ||
+      filteredCandidate !== candidate
+    ) {
+      return
+    }
+
+    const comparison = buildMetadataComparison(
+      'image',
+      sourceBeforeMetadata,
+      afterEntries,
+    )
+    if (!comparison.verified || comparison.remainingSensitive.length > 0) {
+      throw new Error(
+        'Verifikasi gagal: metadata sensitif masih terdeteksi pada gambar hasil sensor.',
+      )
+    }
+
+    const existingId = activeSavedPageId
+    const existingIndex = existingId
+      ? session.pages.findIndex((page) => page.id === existingId)
+      : -1
+    const pageId =
+      existingIndex >= 0 && existingId ? existingId : createId('page')
+    const label = DOCUMENT_FILTER_LABELS[candidate.filter]
+    const committedCandidate: FilteredCandidate = {
+      blob: redacted.blob,
+      info: redacted.info,
+      filter: candidate.filter,
+    }
+    const page: ScannedPage = {
+      id: pageId,
+      sourceType: source.sourceType,
+      originalMeta: buildOriginalMeta(
+        sourceBeforeMetadata,
+        source.originalName,
+      ),
+      blob: redacted.blob,
+      width: redacted.info.width,
+      height: redacted.info.height,
+      rotation: 0,
+      filter: candidate.filter,
+      redactions: redacted.regions.map((region) => ({
+        x: region.x,
+        y: region.y,
+        w: region.width,
+        h: region.height,
+      })),
+    }
+
+    disposeRedactionEditor()
+    filterBusy = false
+    redactionBusy = false
+    sourcePage = null
+    filterSource = null
+    filteredCandidate = committedCandidate
+    sourceBeforeMetadata = []
+    permanentRedactionApplied = true
+    if (existingIndex >= 0) {
+      session.pages[existingIndex] = page
+    } else {
+      session.pages.push(page)
+    }
+    activeSavedPageId = pageId
+    filterPanel.setProcessing(false)
+    filterPanel.hide()
+    editFilterButton.hidden = true
+    preview.setPreview(
+      redacted.blob,
+      createPreviewMeta(`${source.name} · ${label}`, redacted.info),
+    )
+    previewActions.hidden = false
+    metadataPanel.setProcessing(false)
+    metadataPanel.showComparison(comparison)
+    setStatus(
+      `Sensor permanen diterapkan. Halaman disimpan di memori (${session.pages.length} halaman). Filter ${label} · ${redacted.info.width}×${redacted.info.height} px · ${formatFileSize(redacted.info.bytes)}.`,
+      'success',
+    )
+  } catch (error) {
+    if (
+      token !== validationToken ||
+      requestToken !== filterToken ||
+      editorToken !== redactionToken ||
+      filterSource !== source ||
+      filteredCandidate !== candidate
+    ) {
+      return
+    }
+    filterBusy = false
+    redactionBusy = false
+    setStatus(
+      getErrorMessage(
+        error,
+        'Sensor permanen gagal diterapkan. Coba lagi.',
+      ),
+      'error',
+    )
+  }
 }
 
 function handleCancelEditor(token: number): void {
@@ -802,7 +1192,15 @@ cancelButton.addEventListener('click', () => {
 
 editFilterButton.addEventListener('click', () => {
   const candidate = filteredCandidate
-  if (!filterSource || !candidate) return
+  if (
+    !filterSource ||
+    !candidate ||
+    permanentRedactionApplied ||
+    redactionBusy ||
+    redactionEditor
+  ) {
+    return
+  }
   previewActions.hidden = true
   filterPanel.setSelected(candidate.filter)
   filterPanel.setProcessing(false)
