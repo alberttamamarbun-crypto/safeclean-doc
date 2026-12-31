@@ -9,7 +9,7 @@ export type PageSourceType = 'camera' | 'image' | 'pdf'
 
 export type PageRotation = 0 | 90 | 180 | 270
 
-export type ExportPreset = '200KB' | '500KB' | '1MB'
+export type ExportPreset = 'original' | '200KB' | '500KB' | '1MB'
 
 export const MAX_SESSION_PAGES = 20
 export const MAX_SESSION_TOTAL_BYTES = 80 * 1024 * 1024
@@ -61,7 +61,7 @@ export function createDocumentSession(id: string, now = Date.now()): DocumentSes
   return {
     id,
     pages: [],
-    exportPreset: '500KB',
+    exportPreset: 'original',
     watermarkConfig: null,
     lastFilter: 'original',
     createdAt: now,

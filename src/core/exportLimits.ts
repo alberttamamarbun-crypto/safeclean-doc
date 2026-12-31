@@ -1,0 +1,1 @@
+export const MAX_EXPORT_PDF_BYTES = 80 * 1024 * 1024

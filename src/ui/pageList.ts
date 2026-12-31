@@ -414,7 +414,7 @@ export function createPageListController(
 
   function setExporting(next: boolean): void {
     exporting = next
-    exportButton.textContent = next ? 'Menyiapkan PDF...' : 'Ekspor PDF'
+    exportButton.textContent = next ? 'Mengekspor...' : 'Ekspor PDF'
     exportButton.setAttribute('aria-busy', String(next))
     applyDisabledState()
   }

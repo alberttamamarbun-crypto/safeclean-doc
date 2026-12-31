@@ -47,9 +47,21 @@ import {
 } from './core/pdfImport.ts'
 import {
   PdfExportError,
-  buildPdfFromPages,
-  sanitizePdfFilename,
+  exportSessionToPdf,
+  sanitizeExportFilename,
 } from './core/pdfExport.ts'
+import {
+  JpgExportError,
+  exportPageToJpg,
+} from './core/jpgExport.ts'
+import {
+  EXPORT_PRESET_LABELS,
+  formatDecimalBytes,
+} from './core/compression.ts'
+import {
+  createExportPanelController,
+  type ExportRequest,
+} from './ui/exportPanel.ts'
 import {
   createPageListController,
   type PageListController,
@@ -226,6 +238,7 @@ let watermarkBusy = false
 let pdfImporting = false
 let exportingPdf = false
 let pdfImportAbort: AbortController | null = null
+let exportAbort: AbortController | null = null
 let exportToken = 0
 let sourceBeforeMetadata: MetadataEntry[] = []
 let session = createDocumentSession(createId('session'))
@@ -271,7 +284,19 @@ pageList = createPageListController({
     handleDeletePage(pageId)
   },
   onExportPdf: () => {
-    void handleExportPdf()
+    openExportPanel()
+  },
+})
+
+const exportPanel = createExportPanelController({
+  onExport: (request) => {
+    void handleExportRequest(request)
+  },
+  onCancel: () => {
+    handleExportCancel()
+  },
+  onPresetChange: (preset) => {
+    session.exportPreset = preset
   },
 })
 
@@ -285,6 +310,7 @@ main.append(
   actionsSection,
   status,
   pageList.root,
+  exportPanel.root,
   editorHost,
   preview.root,
   filterPanel.root,
@@ -353,9 +379,60 @@ function updatePageListControls(): void {
   pageList.setExporting(exportingPdf)
 }
 
+function updateExportPanelContext(): void {
+  const selected = getSelectedPage()
+  const selectedIndex = selected
+    ? session.pages.findIndex((page) => page.id === selected.id)
+    : -1
+  exportPanel.setContext({
+    pageCount: session.pages.length,
+    selectedPageLabel:
+      selectedIndex >= 0 ? `Halaman ${selectedIndex + 1}` : null,
+    preset: session.exportPreset,
+  })
+}
+
 function syncPageList(): void {
   pageList.update(session.pages, selectedPageId)
   updatePageListControls()
+  updateExportPanelContext()
+}
+
+function openExportPanel(): void {
+  if (exportingPdf || session.pages.length === 0 || isPageListBusy()) return
+  exportPanel.clearPasswords()
+  exportPanel.setMessage('', 'info')
+  updateExportPanelContext()
+  exportPanel.show()
+  setStatus(
+    'Atur format, target ukuran, dan enkripsi lalu pilih ekspor.',
+    'info',
+  )
+}
+
+function closeExportPanel(): void {
+  exportPanel.clearPasswords()
+  exportPanel.setBusy(false)
+  exportPanel.hide()
+}
+
+function handleExportCancel(): void {
+  if (exportingPdf) {
+    exportToken += 1
+    exportAbort?.abort()
+    exportAbort = null
+    exportingPdf = false
+    exportPanel.setBusy(false)
+    exportPanel.clearPasswords()
+    exportPanel.hide()
+    updatePageListControls()
+    setStatus(
+      'Ekspor dibatalkan. Tidak ada file yang diunduh.',
+      'info',
+    )
+    return
+  }
+  closeExportPanel()
 }
 
 function releaseFilterSource(): void {
@@ -1751,7 +1828,7 @@ function revokeAllDownloadUrls(): void {
   }
 }
 
-function triggerPdfDownload(blob: Blob, filename: string): void {
+function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob)
   downloadUrls.add(url)
   try {
@@ -1882,47 +1959,109 @@ async function handlePdfFile(file: File): Promise<void> {
   }
 }
 
-async function handleExportPdf(): Promise<void> {
-  if (
-    exportingPdf ||
-    session.pages.length === 0 ||
-    isPageListBusy()
-  ) {
+async function handleExportRequest(request: ExportRequest): Promise<void> {
+  if (exportingPdf || session.pages.length === 0) {
+    request.password = undefined
     return
   }
 
   const exportId = ++exportToken
+  const controller = new AbortController()
   const pages = [...session.pages]
+  const selectedPage = getSelectedPage()
+  exportAbort = controller
   exportingPdf = true
   updatePageListControls()
+  exportPanel.setBusy(true)
+  exportPanel.setMessage('Menyiapkan hasil ekspor...', 'info')
   setStatus(
-    `Menyiapkan PDF ${pages.length} halaman tanpa metadata...`,
+    request.format === 'jpg'
+      ? 'Menyiapkan JPG halaman terpilih...'
+      : `Menyiapkan PDF ${pages.length} halaman (${EXPORT_PRESET_LABELS[request.preset]})...`,
     'info',
   )
 
   try {
-    const pdfBlob = await buildPdfFromPages(pages)
-    if (exportId !== exportToken) return
+    if (request.format === 'jpg') {
+      if (!selectedPage) {
+        throw new JpgExportError(
+          'INVALID_PAGE',
+          'Pilih halaman terlebih dahulu untuk ekspor JPG.',
+        )
+      }
+      const result = await exportPageToJpg(selectedPage, {
+        preset: request.preset,
+        signal: controller.signal,
+      })
+      if (exportId !== exportToken || controller.signal.aborted) return
+
+      triggerDownload(result.blob, result.filename)
+      const sizeLabel = formatFileSize(result.blob.size)
+      if (result.targetMet) {
+        const message = `JPG siap diunduh (${sizeLabel}). Metadata telah diverifikasi bersih.`
+        exportPanel.setMessage(message, 'success')
+        setStatus(message, 'success')
+      } else {
+        const targetLabel =
+          result.targetBytes !== null
+            ? formatDecimalBytes(result.targetBytes)
+            : 'target'
+        const message = `JPG dibuat (${sizeLabel}), tetapi target ${targetLabel} belum tercapai. Metadata telah diverifikasi bersih.`
+        exportPanel.setMessage(message, 'warning')
+        setStatus(message, 'info')
+      }
+      return
+    }
+
+    const result = await exportSessionToPdf(pages, {
+      preset: request.preset,
+      password: request.password,
+      signal: controller.signal,
+      onProgress: (progress) => {
+        if (exportId !== exportToken || controller.signal.aborted) return
+        const message = `Mengompres halaman ${progress.completed}/${progress.total} (putaran ${progress.round}/${progress.roundCount})...`
+        exportPanel.setMessage(message, 'info')
+        setStatus(message, 'info')
+      },
+    })
+    if (exportId !== exportToken || controller.signal.aborted) return
 
     const rawName = pages[0]?.originalMeta.name ?? ''
     const baseName = rawName.replace(/\.(pdf|png|jpe?g|webp)$/i, '')
-    const filename = sanitizePdfFilename(baseName)
-    triggerPdfDownload(pdfBlob, filename)
-    setStatus(
-      `PDF ${pages.length} halaman siap diunduh (${formatFileSize(pdfBlob.size)}). Metadata telah diverifikasi bersih.`,
-      'success',
-    )
+    const filename = sanitizeExportFilename(baseName, 'pdf')
+    triggerDownload(result.blob, filename)
+    const sizeLabel = formatFileSize(result.blob.size)
+    const safetyNote = result.encrypted
+      ? 'PDF terenkripsi AES-256.'
+      : 'Metadata telah diverifikasi bersih.'
+    if (result.targetMet) {
+      const message = `PDF ${pages.length} halaman siap diunduh (${sizeLabel}). ${safetyNote}`
+      exportPanel.setMessage(message, 'success')
+      setStatus(message, 'success')
+    } else {
+      const targetLabel =
+        result.targetBytes !== null
+          ? formatDecimalBytes(result.targetBytes)
+          : 'target'
+      const message = `PDF dibuat (${sizeLabel}), tetapi target ${targetLabel} belum tercapai. ${safetyNote}`
+      exportPanel.setMessage(message, 'warning')
+      setStatus(message, 'info')
+    }
   } catch (error) {
-    if (exportId !== exportToken) return
-    setStatus(
-      error instanceof PdfExportError
+    if (exportId !== exportToken || controller.signal.aborted) return
+    const message =
+      error instanceof PdfExportError || error instanceof JpgExportError
         ? error.message
-        : getErrorMessage(error, 'PDF gabungan gagal dibuat. Coba lagi.'),
-      'error',
-    )
+        : getErrorMessage(error, 'Ekspor gagal. Coba lagi.')
+    exportPanel.setMessage(message, 'error')
+    setStatus(message, 'error')
   } finally {
+    request.password = undefined
     if (exportId === exportToken) {
+      exportAbort = null
       exportingPdf = false
+      exportPanel.setBusy(false)
+      exportPanel.clearPasswords()
       updatePageListControls()
     }
   }
@@ -2084,8 +2223,11 @@ function resetWholeSession(): void {
   exportToken += 1
   pdfImportAbort?.abort()
   pdfImportAbort = null
+  exportAbort?.abort()
+  exportAbort = null
   pdfImporting = false
   exportingPdf = false
+  exportPanel.reset()
   disposeEditor()
   disposeRedactionEditor()
   disposeWatermarkPanel()
@@ -2104,6 +2246,7 @@ function resetWholeSession(): void {
   filterPanel.setSelected('original')
   pageList.update([], null)
   updatePageListControls()
+  updateExportPanelContext()
 }
 
 resetButton.addEventListener('click', () => {
@@ -2118,6 +2261,9 @@ window.addEventListener(
     exportToken += 1
     pdfImportAbort?.abort()
     pdfImportAbort = null
+    exportAbort?.abort()
+    exportAbort = null
+    exportPanel.reset()
     disposeEditor()
     disposeRedactionEditor()
     disposeWatermarkPanel()
@@ -2127,6 +2273,7 @@ window.addEventListener(
     session.pages.length = 0
     session.watermarkConfig = null
     pageList.destroy()
+    exportPanel.destroy()
     filterPanel.destroy()
     metadataPanel.destroy()
     camera.dispose()

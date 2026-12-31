@@ -66,7 +66,7 @@ describe('createDocumentSession', () => {
     const session = createDocumentSession('sesi-1', 1_700_000_000_000)
     expect(session.id).toBe('sesi-1')
     expect(session.pages).toEqual([])
-    expect(session.exportPreset).toBe('500KB')
+    expect(session.exportPreset).toBe('original')
     expect(session.lastFilter).toBe('original')
     expect(session.createdAt).toBe(1_700_000_000_000)
   })
