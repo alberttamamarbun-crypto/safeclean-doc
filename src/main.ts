@@ -1,6 +1,8 @@
 import './style.css'
 import {
   validateImageBlob,
+  type AllowedImageMime,
+  type ImageFormat,
   type ImageValidationResult,
   type ValidatedImageInfo,
 } from './core/imageValidation.ts'
@@ -14,6 +16,7 @@ import {
 import type { RedactionRegion } from './core/redaction.ts'
 import type { WatermarkConfig } from './core/watermark.ts'
 import {
+  DOCUMENT_FILTERS,
   DOCUMENT_FILTER_LABELS,
   type DocumentFilter,
 } from './core/imageFilters.ts'
@@ -26,10 +29,31 @@ import {
   type MetadataEntry,
 } from './core/metadataSummary.ts'
 import {
+  MAX_SESSION_PAGES,
+  MAX_SESSION_TOTAL_BYTES,
+  canAddPageToSession,
   createDocumentSession,
+  getSessionTotalBytes,
+  isPageLocked,
+  movePageInSession,
+  removePageFromSession,
+  type PageMoveDirection,
   type PageSourceType,
   type ScannedPage,
 } from './core/session.ts'
+import {
+  PdfImportError,
+  importPdfToPages,
+} from './core/pdfImport.ts'
+import {
+  PdfExportError,
+  buildPdfFromPages,
+  sanitizePdfFilename,
+} from './core/pdfExport.ts'
+import {
+  createPageListController,
+  type PageListController,
+} from './ui/pageList.ts'
 import { createCameraController } from './ui/camera.ts'
 import {
   createCornerEditorController,
@@ -194,14 +218,21 @@ let sourcePage: SourcePage | null = null
 let filterSource: FilterSource | null = null
 let filteredCandidate: FilteredCandidate | null = null
 let activeSavedPageId: string | null = null
+let selectedPageId: string | null = null
 let filterBusy = false
 let metadataBusy = false
 let redactionBusy = false
 let watermarkBusy = false
-let permanentRedactionApplied = false
-let watermarkApplied = false
+let pdfImporting = false
+let exportingPdf = false
+let pdfImportAbort: AbortController | null = null
+let exportToken = 0
 let sourceBeforeMetadata: MetadataEntry[] = []
 let session = createDocumentSession(createId('session'))
+let pageList: PageListController
+
+const downloadUrls = new Set<string>()
+const downloadRevokeTimers = new Map<string, number>()
 
 const filterPanel = createFilterPanelController({
   initialFilter: 'original',
@@ -219,6 +250,31 @@ const metadataPanel = createMetadataPanelController({
   },
 })
 
+pageList = createPageListController({
+  onAddPhoto: () => {
+    void startCameraFlow()
+  },
+  onAddImageFile: (file) => {
+    void handleFile(file)
+  },
+  onImportPdfFile: (file) => {
+    void handlePdfFile(file)
+  },
+  onBeforeFilePicker: stopCameraForFilePicker,
+  onSelectPage: (pageId) => {
+    selectPage(pageId)
+  },
+  onMovePage: (pageId, direction) => {
+    handleMovePage(pageId, direction)
+  },
+  onDeletePage: (pageId) => {
+    handleDeletePage(pageId)
+  },
+  onExportPdf: () => {
+    void handleExportPdf()
+  },
+})
+
 const footer = createElement(
   'footer',
   'app-footer',
@@ -228,6 +284,7 @@ const footer = createElement(
 main.append(
   actionsSection,
   status,
+  pageList.root,
   editorHost,
   preview.root,
   filterPanel.root,
@@ -236,10 +293,205 @@ main.append(
   footer,
 )
 app.append(header, main)
+syncPageList()
 
 function setStatus(message: string, kind: 'info' | 'error' | 'success'): void {
   status.textContent = message
   status.dataset.kind = kind
+  if (pageList) updatePageListControls()
+}
+
+function isDocumentFilter(value: string | undefined): value is DocumentFilter {
+  return (
+    value !== undefined &&
+    (DOCUMENT_FILTERS as readonly string[]).includes(value)
+  )
+}
+
+function getInitialFilter(): DocumentFilter {
+  return isDocumentFilter(session.lastFilter)
+    ? session.lastFilter
+    : 'original'
+}
+
+function getPageById(pageId: string | null): ScannedPage | null {
+  if (!pageId) return null
+  return session.pages.find((page) => page.id === pageId) ?? null
+}
+
+function getSelectedPage(): ScannedPage | null {
+  return getPageById(selectedPageId)
+}
+
+function getActivePage(): ScannedPage | null {
+  return getPageById(activeSavedPageId) ?? getPageById(selectedPageId)
+}
+
+function isActivePageLocked(): boolean {
+  const page = getActivePage()
+  return page ? isPageLocked(page) : false
+}
+
+function isPageListBusy(): boolean {
+  return (
+    filterBusy ||
+    metadataBusy ||
+    redactionBusy ||
+    watermarkBusy ||
+    pdfImporting ||
+    exportingPdf ||
+    editor !== null ||
+    redactionEditor !== null ||
+    watermarkPanel !== null ||
+    sourcePage !== null ||
+    !filterPanel.root.hidden
+  )
+}
+
+function updatePageListControls(): void {
+  pageList.setDisabled(isPageListBusy())
+  pageList.setExporting(exportingPdf)
+}
+
+function syncPageList(): void {
+  pageList.update(session.pages, selectedPageId)
+  updatePageListControls()
+}
+
+function releaseFilterSource(): void {
+  filterToken += 1
+  metadataReportToken += 1
+  filterBusy = false
+  metadataBusy = false
+  filterSource = null
+  filteredCandidate = null
+  sourcePage = null
+  sourceBeforeMetadata = []
+}
+
+function getPagePreviewInfo(page: ScannedPage): ValidatedImageInfo {
+  const declared = page.blob.type.split(';')[0]?.trim().toLowerCase() ?? ''
+  let mime: AllowedImageMime = 'image/png'
+  let format: ImageFormat = 'png'
+  if (declared === 'image/jpeg') {
+    mime = 'image/jpeg'
+    format = 'jpeg'
+  } else if (declared === 'image/webp') {
+    mime = 'image/webp'
+    format = 'webp'
+  }
+  return {
+    mime,
+    format,
+    width: page.width,
+    height: page.height,
+    bytes: page.blob.size,
+  }
+}
+
+function getPageDisplayName(page: ScannedPage): string {
+  const index = session.pages.findIndex((item) => item.id === page.id)
+  const base = page.originalMeta.name || 'Halaman'
+  return `${base} · Halaman ${index >= 0 ? index + 1 : '?'}`
+}
+
+function showPagePreview(page: ScannedPage): void {
+  preview.setPreview(
+    page.blob,
+    createPreviewMeta(getPageDisplayName(page), getPagePreviewInfo(page)),
+  )
+  previewActions.hidden = false
+  refreshSelectedPageActions()
+}
+
+function refreshSelectedPageActions(): void {
+  const page = getSelectedPage()
+  if (!page) {
+    editFilterButton.hidden = true
+    return
+  }
+  const canEdit =
+    filterSource !== null &&
+    filteredCandidate !== null &&
+    activeSavedPageId === page.id &&
+    !isPageLocked(page)
+  editFilterButton.hidden = !canEdit
+}
+
+function selectPage(pageId: string): void {
+  if (isPageListBusy()) return
+  const page = getPageById(pageId)
+  if (!page) return
+
+  validationToken += 1
+  releaseFilterSource()
+  selectedPageId = pageId
+  activeSavedPageId = pageId
+  filterPanel.setProcessing(false)
+  filterPanel.hide()
+  metadataPanel.setProcessing(false)
+  metadataPanel.hide()
+  showPagePreview(page)
+  syncPageList()
+  setStatus(
+    isPageLocked(page)
+      ? `Halaman ${session.pages.findIndex((item) => item.id === pageId) + 1} dipilih dan terkunci.`
+      : `Halaman ${session.pages.findIndex((item) => item.id === pageId) + 1} dipilih.`,
+    'info',
+  )
+}
+
+function handleMovePage(pageId: string, direction: PageMoveDirection): void {
+  if (isPageListBusy()) return
+  if (!movePageInSession(session, pageId, direction)) return
+  exportToken += 1
+  syncPageList()
+  if (selectedPageId === pageId) {
+    const page = getPageById(pageId)
+    if (page) showPagePreview(page)
+  }
+  setStatus('Urutan halaman diperbarui.', 'success')
+}
+
+function handleDeletePage(pageId: string): void {
+  if (isPageListBusy()) return
+  const index = session.pages.findIndex((page) => page.id === pageId)
+  if (index < 0) return
+
+  const wasSelected = selectedPageId === pageId || activeSavedPageId === pageId
+  validationToken += 1
+  exportToken += 1
+  removePageFromSession(session, pageId)
+  session.watermarkConfig = null
+
+  if (wasSelected) {
+    releaseFilterSource()
+    filterPanel.setProcessing(false)
+    filterPanel.hide()
+    metadataPanel.setProcessing(false)
+    metadataPanel.hide()
+    const nextPage =
+      session.pages[index] ?? session.pages[index - 1] ?? null
+    if (nextPage) {
+      selectedPageId = nextPage.id
+      activeSavedPageId = nextPage.id
+      showPagePreview(nextPage)
+    } else {
+      selectedPageId = null
+      activeSavedPageId = null
+      preview.clear()
+      previewActions.hidden = true
+      editFilterButton.hidden = true
+    }
+  }
+
+  syncPageList()
+  setStatus(
+    session.pages.length > 0
+      ? `Halaman dihapus dari memori. ${session.pages.length} halaman tersisa di sesi.`
+      : 'Semua halaman telah dihapus dari memori.',
+    'info',
+  )
 }
 
 function setCameraActive(active: boolean): void {
@@ -308,20 +560,21 @@ function resetFilterWorkspace(): void {
   metadataBusy = false
   redactionBusy = false
   watermarkBusy = false
-  watermarkApplied = false
-  permanentRedactionApplied = false
   disposeRedactionEditor()
   disposeWatermarkPanel()
   filterSource = null
   filteredCandidate = null
+  sourcePage = null
   activeSavedPageId = null
-  filterPanel.setSelected('original')
+  selectedPageId = null
+  filterPanel.setSelected(getInitialFilter())
   filterPanel.setProcessing(false)
   filterPanel.setReady(false)
   filterPanel.hide()
   metadataPanel.setProcessing(false)
   metadataPanel.hide()
   editFilterButton.hidden = true
+  syncPageList()
 }
 
 function buildOriginalMeta(
@@ -379,10 +632,11 @@ async function handleStripMetadata(): Promise<void> {
     metadataBusy ||
     redactionBusy ||
     watermarkBusy ||
+    pdfImporting ||
+    exportingPdf ||
     redactionEditor ||
     watermarkPanel ||
-    permanentRedactionApplied ||
-    watermarkApplied
+    isActivePageLocked()
   ) {
     return
   }
@@ -485,23 +739,26 @@ function createCroppedName(originalName: string): string {
 
 function openFilterPanel(token: number, source: FilterSource): void {
   if (token !== validationToken) return
+  const initialFilter = getInitialFilter()
   resetFilterWorkspace()
   filterSource = source
   preview.clear()
   previewActions.hidden = true
-  filterPanel.setSelected('original')
+  filterPanel.setSelected(initialFilter)
   filterPanel.show()
-  void runFilter(source, 'original')
+  updatePageListControls()
+  void runFilter(source, initialFilter)
 }
 
 function handleFilterSelect(filter: DocumentFilter): void {
   const source = filterSource
   if (
     !source ||
-    permanentRedactionApplied ||
-    watermarkApplied ||
+    isActivePageLocked() ||
     redactionBusy ||
     watermarkBusy ||
+    pdfImporting ||
+    exportingPdf ||
     redactionEditor ||
     watermarkPanel
   ) {
@@ -530,7 +787,7 @@ async function runFilter(
     if (token !== validationToken) {
       filterBusy = false
       filterPanel.setProcessing(false)
-      filterPanel.setSelected(filteredCandidate?.filter ?? 'original')
+      filterPanel.setSelected(filteredCandidate?.filter ?? getInitialFilter())
       filterPanel.setReady(filteredCandidate !== null)
       return
     }
@@ -540,6 +797,7 @@ async function runFilter(
       info: result.info,
       filter: result.filter,
     }
+    session.lastFilter = result.filter
     filterBusy = false
     const label = DOCUMENT_FILTER_LABELS[result.filter]
     preview.setPreview(
@@ -559,7 +817,7 @@ async function runFilter(
     if (token !== validationToken) {
       filterBusy = false
       filterPanel.setProcessing(false)
-      filterPanel.setSelected(filteredCandidate?.filter ?? 'original')
+      filterPanel.setSelected(filteredCandidate?.filter ?? getInitialFilter())
       filterPanel.setReady(filteredCandidate !== null)
       return
     }
@@ -567,7 +825,7 @@ async function runFilter(
     filterBusy = false
     metadataReportToken += 1
     filterPanel.setProcessing(false)
-    filterPanel.setSelected(filteredCandidate?.filter ?? 'original')
+    filterPanel.setSelected(filteredCandidate?.filter ?? getInitialFilter())
     filterPanel.setReady(filteredCandidate !== null)
     metadataPanel.hide()
     setStatus(
@@ -577,7 +835,7 @@ async function runFilter(
   }
 }
 
-function handleSavePage(): void {
+function handleSavePage(): boolean {
   const source = filterSource
   const candidate = filteredCandidate
   if (
@@ -586,18 +844,33 @@ function handleSavePage(): void {
     filterBusy ||
     redactionBusy ||
     watermarkBusy ||
+    pdfImporting ||
+    exportingPdf ||
     redactionEditor ||
     watermarkPanel ||
-    permanentRedactionApplied ||
-    watermarkApplied
+    isActivePageLocked()
   ) {
-    return
+    return false
   }
 
   const existingId = activeSavedPageId
   const existingIndex = existingId
     ? session.pages.findIndex((page) => page.id === existingId)
     : -1
+  if (
+    existingIndex < 0 &&
+    !canAddPageToSession(session, candidate.blob.size)
+  ) {
+    const atPageLimit = session.pages.length >= MAX_SESSION_PAGES
+    setStatus(
+      atPageLimit
+        ? `Batas ${MAX_SESSION_PAGES} halaman per sesi tercapai. Hapus halaman lain sebelum menambah.`
+        : `Total ukuran sesi melebihi batas ${Math.round(MAX_SESSION_TOTAL_BYTES / 1024 / 1024)} MB. Hapus halaman lain atau gunakan gambar lebih kecil.`,
+      'error',
+    )
+    return false
+  }
+
   const pageId =
     existingIndex >= 0 && existingId ? existingId : createId('page')
   const page: ScannedPage = {
@@ -613,6 +886,7 @@ function handleSavePage(): void {
     rotation: 0,
     filter: candidate.filter,
     redactions: [],
+    watermarkApplied: false,
   }
 
   if (existingIndex >= 0) {
@@ -622,15 +896,18 @@ function handleSavePage(): void {
   }
 
   activeSavedPageId = pageId
+  selectedPageId = pageId
   filterPanel.hide()
   previewActions.hidden = false
-  editFilterButton.hidden = false
+  refreshSelectedPageActions()
+  syncPageList()
 
   const label = DOCUMENT_FILTER_LABELS[candidate.filter]
   setStatus(
     `Halaman disimpan di memori (${session.pages.length} halaman). Filter ${label} · ${candidate.info.width}×${candidate.info.height} px · ${formatFileSize(candidate.info.bytes)}.`,
     'success',
   )
+  return true
 }
 
 async function openRedactionEditor(): Promise<void> {
@@ -643,10 +920,11 @@ async function openRedactionEditor(): Promise<void> {
     metadataBusy ||
     redactionBusy ||
     watermarkBusy ||
+    pdfImporting ||
+    exportingPdf ||
     redactionEditor ||
     watermarkPanel ||
-    permanentRedactionApplied ||
-    watermarkApplied
+    isActivePageLocked()
   ) {
     return
   }
@@ -660,6 +938,7 @@ async function openRedactionEditor(): Promise<void> {
   filterPanel.hide()
   previewActions.hidden = true
   setStatus('Menyiapkan editor sensor...', 'info')
+  updatePageListControls()
 
   let controller: RedactionEditorController
   try {
@@ -709,6 +988,7 @@ async function openRedactionEditor(): Promise<void> {
         filterPanel.setProcessing(false)
         filterPanel.setReady(true)
         filterPanel.show()
+        updatePageListControls()
       }
       return
     }
@@ -716,6 +996,7 @@ async function openRedactionEditor(): Promise<void> {
     filterPanel.setProcessing(false)
     filterPanel.setReady(true)
     filterPanel.show()
+    updatePageListControls()
     setStatus(
       getErrorMessage(error, 'Editor sensor gagal dibuka. Coba lagi.'),
       'error',
@@ -741,6 +1022,7 @@ async function openRedactionEditor(): Promise<void> {
       filterPanel.setProcessing(false)
       filterPanel.setReady(true)
       filterPanel.show()
+      updatePageListControls()
     }
     return
   }
@@ -785,6 +1067,7 @@ function handleCancelRedaction(
   filterPanel.setProcessing(false)
   filterPanel.setReady(true)
   filterPanel.show()
+  updatePageListControls()
   preview.setPreview(
     candidate.blob,
     createPreviewMeta(
@@ -830,7 +1113,7 @@ function handleSkipRedaction(
       candidate.info,
     ),
   )
-  handleSavePage()
+  if (!handleSavePage()) return
   setStatus(
     'Sensor dilewati. Halaman disimpan tanpa redaksi.',
     'success',
@@ -908,6 +1191,25 @@ async function handleApplyRedaction(
     const existingIndex = existingId
       ? session.pages.findIndex((page) => page.id === existingId)
       : -1
+    const existingPage = existingIndex >= 0 ? session.pages[existingIndex] : null
+    const sizeDelta = existingPage
+      ? redacted.blob.size - existingPage.blob.size
+      : redacted.blob.size
+    if (
+      sizeDelta > 0 &&
+      getSessionTotalBytes(session) + sizeDelta > MAX_SESSION_TOTAL_BYTES
+    ) {
+      throw new Error(
+        `Total ukuran sesi melebihi batas ${Math.round(MAX_SESSION_TOTAL_BYTES / 1024 / 1024)} MB. Hapus halaman lain atau gunakan gambar lebih kecil.`,
+      )
+    }
+    if (existingIndex < 0 && !canAddPageToSession(session, redacted.blob.size)) {
+      throw new Error(
+        session.pages.length >= MAX_SESSION_PAGES
+          ? `Batas ${MAX_SESSION_PAGES} halaman per sesi tercapai.`
+          : `Total ukuran sesi melebihi batas ${Math.round(MAX_SESSION_TOTAL_BYTES / 1024 / 1024)} MB.`,
+      )
+    }
     const pageId =
       existingIndex >= 0 && existingId ? existingId : createId('page')
     const label = DOCUMENT_FILTER_LABELS[candidate.filter]
@@ -934,6 +1236,7 @@ async function handleApplyRedaction(
         w: region.width,
         h: region.height,
       })),
+      watermarkApplied: false,
     }
 
     disposeRedactionEditor()
@@ -943,13 +1246,13 @@ async function handleApplyRedaction(
     filterSource = null
     filteredCandidate = committedCandidate
     sourceBeforeMetadata = []
-    permanentRedactionApplied = true
     if (existingIndex >= 0) {
       session.pages[existingIndex] = page
     } else {
       session.pages.push(page)
     }
     activeSavedPageId = pageId
+    selectedPageId = pageId
     filterPanel.setProcessing(false)
     filterPanel.hide()
     editFilterButton.hidden = true
@@ -960,6 +1263,7 @@ async function handleApplyRedaction(
     previewActions.hidden = false
     metadataPanel.setProcessing(false)
     metadataPanel.showComparison(comparison)
+    syncPageList()
     setStatus(
       `Sensor permanen diterapkan. Halaman disimpan di memori (${session.pages.length} halaman). Filter ${label} · ${redacted.info.width}×${redacted.info.height} px · ${formatFileSize(redacted.info.bytes)}.`,
       'success',
@@ -1009,9 +1313,10 @@ function restoreWatermarkPagePreview(
     createPreviewMeta(displayName, candidate.info),
   )
   previewActions.hidden = false
-  editFilterButton.hidden = permanentRedactionApplied || watermarkApplied
+  refreshSelectedPageActions()
   filterPanel.setProcessing(false)
   metadataPanel.setProcessing(false)
+  syncPageList()
 }
 
 async function openWatermarkPanel(
@@ -1027,9 +1332,11 @@ async function openWatermarkPanel(
     filterBusy ||
     redactionBusy ||
     watermarkBusy ||
+    pdfImporting ||
+    exportingPdf ||
     redactionEditor ||
     watermarkPanel ||
-    watermarkApplied
+    page.watermarkApplied === true
   ) {
     return
   }
@@ -1042,6 +1349,7 @@ async function openWatermarkPanel(
   previewActions.hidden = true
   editFilterButton.hidden = true
   setStatus('Menyiapkan panel watermark...', 'info')
+  updatePageListControls()
 
   let controller: WatermarkPanelController
   try {
@@ -1208,9 +1516,21 @@ async function handleApplyWatermark(
       return
     }
 
+    const watermarkDelta = watermarked.blob.size - page.blob.size
+    if (
+      watermarkDelta > 0 &&
+      getSessionTotalBytes(session) + watermarkDelta >
+        MAX_SESSION_TOTAL_BYTES
+    ) {
+      throw new Error(
+        `Total ukuran sesi melebihi batas ${Math.round(MAX_SESSION_TOTAL_BYTES / 1024 / 1024)} MB. Gunakan gambar lebih kecil.`,
+      )
+    }
+
     page.blob = watermarked.blob
     page.width = watermarked.info.width
     page.height = watermarked.info.height
+    page.watermarkApplied = true
     delete page.ocrText
 
     filteredCandidate = {
@@ -1218,8 +1538,9 @@ async function handleApplyWatermark(
       info: watermarked.info,
       filter: candidate.filter,
     }
-    watermarkApplied = true
     session.watermarkConfig = { ...config }
+    selectedPageId = target.pageId
+    activeSavedPageId = target.pageId
     sourcePage = null
     filterSource = null
     sourceBeforeMetadata = []
@@ -1233,6 +1554,7 @@ async function handleApplyWatermark(
     previewActions.hidden = false
     editFilterButton.hidden = true
     metadataPanel.setProcessing(false)
+    syncPageList()
     setStatus(
       `Watermark diterapkan ke dalam piksel halaman (${watermarked.info.width}×${watermarked.info.height} px · ${formatFileSize(watermarked.info.bytes)}).`,
       'success',
@@ -1261,6 +1583,7 @@ function handleCancelEditor(token: number): void {
   validationToken += 1
   disposeEditor()
   const source = sourcePage
+  sourcePage = null
   if (source) {
     showPreview(source.blob, source.name, source.info)
     setStatus(
@@ -1329,6 +1652,7 @@ async function openCornerEditor(
     detection = await detectDocumentQuad(blob)
   } catch (error) {
     if (token !== validationToken) return
+    sourcePage = null
     showPreview(blob, name, info)
     setStatus(
       getErrorMessage(error, 'Dokumen gagal dideteksi. Coba lagi.'),
@@ -1351,6 +1675,7 @@ async function openCornerEditor(
     })
   } catch (error) {
     if (token !== validationToken) return
+    sourcePage = null
     showPreview(blob, name, info)
     setStatus(
       getErrorMessage(error, 'Editor sudut gagal dibuka. Coba lagi.'),
@@ -1375,6 +1700,7 @@ async function openCornerEditor(
 }
 
 async function handleFile(file: File): Promise<void> {
+  if (pdfImporting || exportingPdf) return
   const token = ++validationToken
   setStatus('Memeriksa file...', 'info')
 
@@ -1408,6 +1734,200 @@ async function handleFile(file: File): Promise<void> {
   await openCornerEditor(file, file.name, result.info, 'image')
 }
 
+function revokeDownloadUrl(url: string): void {
+  const timer = downloadRevokeTimers.get(url)
+  if (timer !== undefined) {
+    window.clearTimeout(timer)
+    downloadRevokeTimers.delete(url)
+  }
+  if (downloadUrls.delete(url)) {
+    URL.revokeObjectURL(url)
+  }
+}
+
+function revokeAllDownloadUrls(): void {
+  for (const url of Array.from(downloadUrls)) {
+    revokeDownloadUrl(url)
+  }
+}
+
+function triggerPdfDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob)
+  downloadUrls.add(url)
+  try {
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = filename
+    anchor.rel = 'noopener'
+    anchor.hidden = true
+    document.body.append(anchor)
+    anchor.click()
+    anchor.remove()
+  } catch (error) {
+    revokeDownloadUrl(url)
+    throw error
+  }
+
+  const timer = window.setTimeout(() => {
+    revokeDownloadUrl(url)
+  }, 3000)
+  downloadRevokeTimers.set(url, timer)
+}
+
+async function handlePdfFile(file: File): Promise<void> {
+  if (pdfImporting || isPageListBusy()) return
+
+  const token = ++validationToken
+  const importSession = session
+  const controller = new AbortController()
+  pdfImportAbort?.abort()
+  pdfImportAbort = controller
+  pdfImporting = true
+  updatePageListControls()
+  setStatus('Memeriksa dan mengimpor PDF secara lokal...', 'info')
+
+  try {
+    const importedPages = await importPdfToPages(file, {
+      session: importSession,
+      fileName: file.name,
+      signal: controller.signal,
+      onProgress: (completed, total) => {
+        if (
+          token !== validationToken ||
+          pdfImportAbort !== controller ||
+          controller.signal.aborted
+        ) {
+          return
+        }
+        setStatus(
+          `Merender halaman PDF ${completed}/${total} secara lokal...`,
+          'info',
+        )
+      },
+    })
+
+    if (
+      token !== validationToken ||
+      session !== importSession ||
+      pdfImportAbort !== controller ||
+      controller.signal.aborted
+    ) {
+      return
+    }
+
+    if (
+      session.pages.length + importedPages.length > MAX_SESSION_PAGES
+    ) {
+      throw new PdfImportError(
+        'TOO_MANY_PAGES',
+        `Jumlah halaman melebihi batas ${MAX_SESSION_PAGES} halaman per sesi.`,
+      )
+    }
+
+    let projectedBytes = getSessionTotalBytes(session)
+    for (const page of importedPages) {
+      projectedBytes += page.blob.size
+      if (projectedBytes > MAX_SESSION_TOTAL_BYTES) {
+        throw new PdfImportError(
+          'SESSION_TOO_LARGE',
+          `Total ukuran sesi melebihi batas ${Math.round(MAX_SESSION_TOTAL_BYTES / 1024 / 1024)} MB.`,
+        )
+      }
+    }
+
+    releaseFilterSource()
+    disposeRedactionEditor()
+    disposeWatermarkPanel()
+    filterPanel.setProcessing(false)
+    filterPanel.hide()
+    metadataPanel.setProcessing(false)
+    metadataPanel.hide()
+    filterPanel.setSelected(getInitialFilter())
+
+    session.pages.push(...importedPages)
+    const firstPage = importedPages[0]
+    selectedPageId = firstPage.id
+    activeSavedPageId = firstPage.id
+    showPagePreview(firstPage)
+    syncPageList()
+    setStatus(
+      `${importedPages.length} halaman PDF diimpor ke memori. Total ${session.pages.length} halaman di sesi.`,
+      'success',
+    )
+  } catch (error) {
+    if (
+      token !== validationToken ||
+      session !== importSession ||
+      controller.signal.aborted
+    ) {
+      return
+    }
+    if (error instanceof PdfImportError && error.code === 'CANCELLED') {
+      return
+    }
+    setStatus(
+      error instanceof PdfImportError
+        ? error.message
+        : getErrorMessage(error, 'PDF gagal diimpor. Coba lagi dengan file lain.'),
+      'error',
+    )
+  } finally {
+    if (pdfImportAbort === controller) {
+      pdfImportAbort = null
+      pdfImporting = false
+    }
+    if (token === validationToken) {
+      updatePageListControls()
+    }
+  }
+}
+
+async function handleExportPdf(): Promise<void> {
+  if (
+    exportingPdf ||
+    session.pages.length === 0 ||
+    isPageListBusy()
+  ) {
+    return
+  }
+
+  const exportId = ++exportToken
+  const pages = [...session.pages]
+  exportingPdf = true
+  updatePageListControls()
+  setStatus(
+    `Menyiapkan PDF ${pages.length} halaman tanpa metadata...`,
+    'info',
+  )
+
+  try {
+    const pdfBlob = await buildPdfFromPages(pages)
+    if (exportId !== exportToken) return
+
+    const rawName = pages[0]?.originalMeta.name ?? ''
+    const baseName = rawName.replace(/\.(pdf|png|jpe?g|webp)$/i, '')
+    const filename = sanitizePdfFilename(baseName)
+    triggerPdfDownload(pdfBlob, filename)
+    setStatus(
+      `PDF ${pages.length} halaman siap diunduh (${formatFileSize(pdfBlob.size)}). Metadata telah diverifikasi bersih.`,
+      'success',
+    )
+  } catch (error) {
+    if (exportId !== exportToken) return
+    setStatus(
+      error instanceof PdfExportError
+        ? error.message
+        : getErrorMessage(error, 'PDF gabungan gagal dibuat. Coba lagi.'),
+      'error',
+    )
+  } finally {
+    if (exportId === exportToken) {
+      exportingPdf = false
+      updatePageListControls()
+    }
+  }
+}
+
 const camera = createCameraController(video, {
   onError: (_code, message) => {
     setCameraActive(false)
@@ -1415,6 +1935,11 @@ const camera = createCameraController(video, {
     setStatus(message, 'error')
   },
   onCapture: async (blob, width, height) => {
+    if (pdfImporting || exportingPdf) {
+      setCameraActive(false)
+      setStatus('Tunggu proses impor atau ekspor selesai.', 'info')
+      return
+    }
     const token = ++validationToken
     const mime = blob.type || 'image/jpeg'
     const name = `kamera-${Date.now()}.jpg`
@@ -1463,7 +1988,11 @@ const camera = createCameraController(video, {
   },
 })
 
-startButton.addEventListener('click', async () => {
+async function startCameraFlow(): Promise<void> {
+  if (pdfImporting || exportingPdf) {
+    setStatus('Tunggu proses impor atau ekspor selesai.', 'info')
+    return
+  }
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
     showFallbackButton()
     setStatus(
@@ -1484,6 +2013,10 @@ startButton.addEventListener('click', async () => {
   } else {
     setCameraActive(false)
   }
+}
+
+startButton.addEventListener('click', () => {
+  void startCameraFlow()
 })
 
 captureButton.addEventListener('click', async () => {
@@ -1507,20 +2040,23 @@ editFilterButton.addEventListener('click', () => {
   if (
     !filterSource ||
     !candidate ||
-    permanentRedactionApplied ||
-    watermarkApplied ||
+    isActivePageLocked() ||
     redactionBusy ||
     watermarkBusy ||
+    pdfImporting ||
+    exportingPdf ||
     redactionEditor ||
     watermarkPanel
   ) {
     return
   }
   previewActions.hidden = true
+  editFilterButton.hidden = true
   filterPanel.setSelected(candidate.filter)
   filterPanel.setProcessing(false)
   filterPanel.setReady(true)
   filterPanel.show()
+  updatePageListControls()
   setStatus(
     'Pilih filter lain lalu simpan halaman untuk memperbarui hasil.',
     'info',
@@ -1528,40 +2064,50 @@ editFilterButton.addEventListener('click', () => {
 })
 
 deleteButton.addEventListener('click', () => {
+  const deletingId = activeSavedPageId ?? selectedPageId
+  if (deletingId) {
+    handleDeletePage(deletingId)
+    return
+  }
   validationToken += 1
   disposeEditor()
   sourcePage = null
   sourceBeforeMetadata = []
-  const deletingId = activeSavedPageId
-  if (deletingId) {
-    const index = session.pages.findIndex((page) => page.id === deletingId)
-    if (index >= 0) session.pages.splice(index, 1)
-  }
-  session.watermarkConfig = null
   resetFilterWorkspace()
   preview.clear()
   previewActions.hidden = true
-  setStatus(
-    deletingId
-      ? `Halaman dihapus dari memori. ${session.pages.length} halaman tersisa di sesi.`
-      : 'Pratinjau dihapus dari memori.',
-    'info',
-  )
+  setStatus('Pratinjau dihapus dari memori.', 'info')
 })
 
-resetButton.addEventListener('click', () => {
+function resetWholeSession(): void {
   validationToken += 1
+  exportToken += 1
+  pdfImportAbort?.abort()
+  pdfImportAbort = null
+  pdfImporting = false
+  exportingPdf = false
   disposeEditor()
+  disposeRedactionEditor()
+  disposeWatermarkPanel()
   sourcePage = null
   sourceBeforeMetadata = []
   resetFilterWorkspace()
+  revokeAllDownloadUrls()
   session = createDocumentSession(createId('session'))
-  session.watermarkConfig = null
+  selectedPageId = null
+  activeSavedPageId = null
   camera.stop()
   setCameraActive(false)
   preview.clear()
   previewActions.hidden = true
   fallbackPanel.hidden = true
+  filterPanel.setSelected('original')
+  pageList.update([], null)
+  updatePageListControls()
+}
+
+resetButton.addEventListener('click', () => {
+  resetWholeSession()
   setStatus('Sesi direset. Semua pratinjau di memori telah dibersihkan.', 'info')
 })
 
@@ -1569,12 +2115,18 @@ window.addEventListener(
   'pagehide',
   () => {
     validationToken += 1
+    exportToken += 1
+    pdfImportAbort?.abort()
+    pdfImportAbort = null
     disposeEditor()
+    disposeRedactionEditor()
+    disposeWatermarkPanel()
     sourcePage = null
     sourceBeforeMetadata = []
-    resetFilterWorkspace()
+    revokeAllDownloadUrls()
     session.pages.length = 0
     session.watermarkConfig = null
+    pageList.destroy()
     filterPanel.destroy()
     metadataPanel.destroy()
     camera.dispose()

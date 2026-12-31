@@ -11,6 +11,9 @@ export type PageRotation = 0 | 90 | 180 | 270
 
 export type ExportPreset = '200KB' | '500KB' | '1MB'
 
+export const MAX_SESSION_PAGES = 20
+export const MAX_SESSION_TOTAL_BYTES = 80 * 1024 * 1024
+
 export interface ScannedPage {
   id: string
   sourceType: PageSourceType
@@ -21,6 +24,7 @@ export interface ScannedPage {
   rotation: PageRotation
   filter: string
   redactions: RedactionBox[]
+  watermarkApplied?: boolean
   ocrText?: string
 }
 
@@ -29,8 +33,11 @@ export interface DocumentSession {
   pages: ScannedPage[]
   exportPreset: ExportPreset
   watermarkConfig: unknown
+  lastFilter?: string
   createdAt: number
 }
+
+export type PageMoveDirection = 'up' | 'down'
 
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0
@@ -56,6 +63,65 @@ export function createDocumentSession(id: string, now = Date.now()): DocumentSes
     pages: [],
     exportPreset: '500KB',
     watermarkConfig: null,
+    lastFilter: 'original',
     createdAt: now,
   }
+}
+
+export function isPageRedacted(page: ScannedPage): boolean {
+  return page.redactions.length > 0
+}
+
+export function isPageWatermarked(page: ScannedPage): boolean {
+  return page.watermarkApplied === true
+}
+
+export function isPageLocked(page: ScannedPage): boolean {
+  return isPageRedacted(page) || isPageWatermarked(page)
+}
+
+export function getSessionTotalBytes(session: DocumentSession): number {
+  let total = 0
+  for (const page of session.pages) {
+    const size = page.blob?.size ?? 0
+    if (Number.isFinite(size) && size > 0) {
+      total += size
+    }
+  }
+  return total
+}
+
+export function canAddPageToSession(
+  session: DocumentSession,
+  nextBytes: number,
+): boolean {
+  if (session.pages.length >= MAX_SESSION_PAGES) return false
+  if (!Number.isFinite(nextBytes) || nextBytes < 0) return false
+  return getSessionTotalBytes(session) + nextBytes <= MAX_SESSION_TOTAL_BYTES
+}
+
+export function movePageInSession(
+  session: DocumentSession,
+  pageId: string,
+  direction: PageMoveDirection,
+): boolean {
+  const index = session.pages.findIndex((page) => page.id === pageId)
+  if (index < 0) return false
+  const targetIndex = direction === 'up' ? index - 1 : index + 1
+  if (targetIndex < 0 || targetIndex >= session.pages.length) return false
+  const current = session.pages[index]
+  const target = session.pages[targetIndex]
+  session.pages[index] = target
+  session.pages[targetIndex] = current
+  return true
+}
+
+export function removePageFromSession(
+  session: DocumentSession,
+  pageId: string,
+): ScannedPage | null {
+  const index = session.pages.findIndex((page) => page.id === pageId)
+  if (index < 0) return null
+  const [removed] = session.pages.splice(index, 1)
+  return removed ?? null
 }
