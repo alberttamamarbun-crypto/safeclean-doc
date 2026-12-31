@@ -6,11 +6,13 @@ import {
 } from './core/imageValidation.ts'
 import { applyDocumentFilter } from './core/documentFilter.ts'
 import { applyRedactionsToBlob } from './core/documentRedaction.ts'
+import { applyWatermarkToBlob } from './core/documentWatermark.ts'
 import {
   detectDocumentQuad,
   extractDocumentImage,
 } from './core/documentScan.ts'
 import type { RedactionRegion } from './core/redaction.ts'
+import type { WatermarkConfig } from './core/watermark.ts'
 import {
   DOCUMENT_FILTER_LABELS,
   type DocumentFilter,
@@ -45,6 +47,10 @@ import {
   createRedactionEditorController,
   type RedactionEditorController,
 } from './ui/redactionEditor.ts'
+import {
+  createWatermarkPanelController,
+  type WatermarkPanelController,
+} from './ui/watermarkPanel.ts'
 
 const app = document.querySelector<HTMLDivElement>('#app')
 if (!app) {
@@ -180,8 +186,10 @@ let validationToken = 0
 let filterToken = 0
 let metadataReportToken = 0
 let redactionToken = 0
+let watermarkToken = 0
 let editor: CornerEditorController | null = null
 let redactionEditor: RedactionEditorController | null = null
+let watermarkPanel: WatermarkPanelController | null = null
 let sourcePage: SourcePage | null = null
 let filterSource: FilterSource | null = null
 let filteredCandidate: FilteredCandidate | null = null
@@ -189,7 +197,9 @@ let activeSavedPageId: string | null = null
 let filterBusy = false
 let metadataBusy = false
 let redactionBusy = false
+let watermarkBusy = false
 let permanentRedactionApplied = false
+let watermarkApplied = false
 let sourceBeforeMetadata: MetadataEntry[] = []
 let session = createDocumentSession(createId('session'))
 
@@ -281,15 +291,27 @@ function disposeRedactionEditor(): void {
   editorHost.replaceChildren()
 }
 
+function disposeWatermarkPanel(): void {
+  const current = watermarkPanel
+  watermarkPanel = null
+  watermarkToken += 1
+  current?.destroy()
+  editorHost.replaceChildren()
+}
+
 function resetFilterWorkspace(): void {
   filterToken += 1
   metadataReportToken += 1
   redactionToken += 1
+  watermarkToken += 1
   filterBusy = false
   metadataBusy = false
   redactionBusy = false
+  watermarkBusy = false
+  watermarkApplied = false
   permanentRedactionApplied = false
   disposeRedactionEditor()
+  disposeWatermarkPanel()
   filterSource = null
   filteredCandidate = null
   activeSavedPageId = null
@@ -356,8 +378,11 @@ async function handleStripMetadata(): Promise<void> {
     filterBusy ||
     metadataBusy ||
     redactionBusy ||
+    watermarkBusy ||
     redactionEditor ||
-    permanentRedactionApplied
+    watermarkPanel ||
+    permanentRedactionApplied ||
+    watermarkApplied
   ) {
     return
   }
@@ -474,8 +499,11 @@ function handleFilterSelect(filter: DocumentFilter): void {
   if (
     !source ||
     permanentRedactionApplied ||
+    watermarkApplied ||
     redactionBusy ||
-    redactionEditor
+    watermarkBusy ||
+    redactionEditor ||
+    watermarkPanel
   ) {
     return
   }
@@ -557,8 +585,11 @@ function handleSavePage(): void {
     !candidate ||
     filterBusy ||
     redactionBusy ||
+    watermarkBusy ||
     redactionEditor ||
-    permanentRedactionApplied
+    watermarkPanel ||
+    permanentRedactionApplied ||
+    watermarkApplied
   ) {
     return
   }
@@ -611,8 +642,11 @@ async function openRedactionEditor(): Promise<void> {
     filterBusy ||
     metadataBusy ||
     redactionBusy ||
+    watermarkBusy ||
     redactionEditor ||
-    permanentRedactionApplied
+    watermarkPanel ||
+    permanentRedactionApplied ||
+    watermarkApplied
   ) {
     return
   }
@@ -802,6 +836,14 @@ function handleSkipRedaction(
     'success',
   )
   void refreshMetadataReport(token, requestToken, candidate.blob)
+  const savedPageId = activeSavedPageId
+  if (savedPageId && filteredCandidate === candidate) {
+    void openWatermarkPanel({
+      pageId: savedPageId,
+      sourceWasRedacted: false,
+      displayName: `${source.name} · ${DOCUMENT_FILTER_LABELS[candidate.filter]}`,
+    })
+  }
 }
 
 async function handleApplyRedaction(
@@ -922,6 +964,11 @@ async function handleApplyRedaction(
       `Sensor permanen diterapkan. Halaman disimpan di memori (${session.pages.length} halaman). Filter ${label} · ${redacted.info.width}×${redacted.info.height} px · ${formatFileSize(redacted.info.bytes)}.`,
       'success',
     )
+    void openWatermarkPanel({
+      pageId,
+      sourceWasRedacted: true,
+      displayName: `${source.name} · ${label}`,
+    })
   } catch (error) {
     if (
       token !== validationToken ||
@@ -941,6 +988,271 @@ async function handleApplyRedaction(
       ),
       'error',
     )
+  }
+}
+
+interface WatermarkPanelTarget {
+  pageId: string
+  sourceWasRedacted: boolean
+  displayName: string
+}
+
+function restoreWatermarkPagePreview(
+  pageId: string,
+  candidate: FilteredCandidate,
+  displayName: string,
+): void {
+  const page = session.pages.find((item) => item.id === pageId)
+  if (!page) return
+  preview.setPreview(
+    candidate.blob,
+    createPreviewMeta(displayName, candidate.info),
+  )
+  previewActions.hidden = false
+  editFilterButton.hidden = permanentRedactionApplied || watermarkApplied
+  filterPanel.setProcessing(false)
+  metadataPanel.setProcessing(false)
+}
+
+async function openWatermarkPanel(
+  target: WatermarkPanelTarget,
+): Promise<void> {
+  const token = validationToken
+  const candidate = filteredCandidate
+  const page = session.pages.find((item) => item.id === target.pageId)
+  if (
+    !candidate ||
+    !page ||
+    page.blob !== candidate.blob ||
+    filterBusy ||
+    redactionBusy ||
+    watermarkBusy ||
+    redactionEditor ||
+    watermarkPanel ||
+    watermarkApplied
+  ) {
+    return
+  }
+
+  const panelToken = ++watermarkToken
+  watermarkBusy = true
+  filterPanel.setProcessing(false)
+  filterPanel.hide()
+  preview.clear()
+  previewActions.hidden = true
+  editFilterButton.hidden = true
+  setStatus('Menyiapkan panel watermark...', 'info')
+
+  let controller: WatermarkPanelController
+  try {
+    controller = await createWatermarkPanelController({
+      blob: candidate.blob,
+      info: candidate.info,
+      sourceWasRedacted: target.sourceWasRedacted,
+      initialConfig: session.watermarkConfig,
+      onSaveWithoutWatermark: () => {
+        handleDismissWatermark(
+          token,
+          panelToken,
+          target,
+          candidate,
+          'saved',
+        )
+      },
+      onApply: (config) =>
+        handleApplyWatermark(
+          token,
+          panelToken,
+          target,
+          candidate,
+          config,
+        ),
+      onCancel: () => {
+        handleDismissWatermark(
+          token,
+          panelToken,
+          target,
+          candidate,
+          'cancelled',
+        )
+      },
+    })
+  } catch (error) {
+    if (
+      token === validationToken &&
+      panelToken === watermarkToken &&
+      filteredCandidate === candidate
+    ) {
+      watermarkBusy = false
+      restoreWatermarkPagePreview(
+        target.pageId,
+        candidate,
+        target.displayName,
+      )
+      setStatus(
+        getErrorMessage(error, 'Panel watermark gagal dibuka. Coba lagi.'),
+        'error',
+      )
+    }
+    return
+  }
+
+  if (
+    token !== validationToken ||
+    panelToken !== watermarkToken ||
+    filteredCandidate !== candidate
+  ) {
+    controller.destroy()
+    if (panelToken === watermarkToken) {
+      watermarkBusy = false
+    }
+    return
+  }
+
+  watermarkPanel = controller
+  watermarkBusy = false
+  editorHost.append(controller.root)
+  filterPanel.hide()
+  preview.clear()
+  previewActions.hidden = true
+  editFilterButton.hidden = true
+  metadataPanel.setProcessing(false)
+  setStatus(
+    'Pilih "Tanpa Watermark" atau "Pakai Watermark", lalu simpan halaman.',
+    'info',
+  )
+}
+
+function handleDismissWatermark(
+  token: number,
+  panelToken: number,
+  target: WatermarkPanelTarget,
+  candidate: FilteredCandidate,
+  action: 'saved' | 'cancelled',
+): void {
+  if (
+    token !== validationToken ||
+    panelToken !== watermarkToken ||
+    watermarkBusy ||
+    watermarkPanel === null ||
+    filteredCandidate !== candidate
+  ) {
+    return
+  }
+
+  const page = session.pages.find((item) => item.id === target.pageId)
+  if (!page || page.blob !== candidate.blob) return
+
+  disposeWatermarkPanel()
+  watermarkBusy = false
+  restoreWatermarkPagePreview(target.pageId, candidate, target.displayName)
+  setStatus(
+    action === 'saved'
+      ? 'Halaman disimpan tanpa watermark.'
+      : 'Watermark dibatalkan. Halaman tidak diubah.',
+    action === 'saved' ? 'success' : 'info',
+  )
+}
+
+async function handleApplyWatermark(
+  token: number,
+  panelToken: number,
+  target: WatermarkPanelTarget,
+  candidate: FilteredCandidate,
+  config: WatermarkConfig,
+): Promise<void> {
+  if (
+    token !== validationToken ||
+    panelToken !== watermarkToken ||
+    watermarkBusy ||
+    watermarkPanel === null ||
+    filteredCandidate !== candidate
+  ) {
+    return
+  }
+
+  const initialPage = session.pages.find(
+    (item) => item.id === target.pageId,
+  )
+  if (!initialPage || initialPage.blob !== candidate.blob) return
+
+  watermarkBusy = true
+  watermarkPanel.setProcessing(true)
+  setStatus('Menerapkan watermark ke dalam piksel gambar...', 'info')
+
+  try {
+    const watermarked = await applyWatermarkToBlob(candidate.blob, config, {
+      sourceWasRedacted: target.sourceWasRedacted,
+    })
+
+    if (
+      token !== validationToken ||
+      panelToken !== watermarkToken ||
+      filteredCandidate !== candidate
+    ) {
+      if (panelToken === watermarkToken) {
+        watermarkBusy = false
+        watermarkPanel?.setProcessing(false)
+      }
+      return
+    }
+
+    const page = session.pages.find((item) => item.id === target.pageId)
+    if (
+      !page ||
+      page.blob !== candidate.blob ||
+      watermarkPanel === null
+    ) {
+      watermarkBusy = false
+      watermarkPanel?.setProcessing(false)
+      return
+    }
+
+    page.blob = watermarked.blob
+    page.width = watermarked.info.width
+    page.height = watermarked.info.height
+    delete page.ocrText
+
+    filteredCandidate = {
+      blob: watermarked.blob,
+      info: watermarked.info,
+      filter: candidate.filter,
+    }
+    watermarkApplied = true
+    session.watermarkConfig = { ...config }
+    sourcePage = null
+    filterSource = null
+    sourceBeforeMetadata = []
+
+    watermarkBusy = false
+    disposeWatermarkPanel()
+    preview.setPreview(
+      watermarked.blob,
+      createPreviewMeta(target.displayName, watermarked.info),
+    )
+    previewActions.hidden = false
+    editFilterButton.hidden = true
+    metadataPanel.setProcessing(false)
+    setStatus(
+      `Watermark diterapkan ke dalam piksel halaman (${watermarked.info.width}×${watermarked.info.height} px · ${formatFileSize(watermarked.info.bytes)}).`,
+      'success',
+    )
+  } catch (error) {
+    if (token !== validationToken || panelToken !== watermarkToken) {
+      if (panelToken === watermarkToken) {
+        watermarkBusy = false
+        watermarkPanel?.setProcessing(false)
+      }
+      return
+    }
+    watermarkBusy = false
+    watermarkPanel?.setProcessing(false)
+    const message = getErrorMessage(
+      error,
+      'Watermark gagal diterapkan. Coba lagi.',
+    )
+    watermarkPanel?.showError(message)
+    setStatus(message, 'error')
   }
 }
 
@@ -1196,8 +1508,11 @@ editFilterButton.addEventListener('click', () => {
     !filterSource ||
     !candidate ||
     permanentRedactionApplied ||
+    watermarkApplied ||
     redactionBusy ||
-    redactionEditor
+    watermarkBusy ||
+    redactionEditor ||
+    watermarkPanel
   ) {
     return
   }
@@ -1222,6 +1537,7 @@ deleteButton.addEventListener('click', () => {
     const index = session.pages.findIndex((page) => page.id === deletingId)
     if (index >= 0) session.pages.splice(index, 1)
   }
+  session.watermarkConfig = null
   resetFilterWorkspace()
   preview.clear()
   previewActions.hidden = true
@@ -1240,6 +1556,7 @@ resetButton.addEventListener('click', () => {
   sourceBeforeMetadata = []
   resetFilterWorkspace()
   session = createDocumentSession(createId('session'))
+  session.watermarkConfig = null
   camera.stop()
   setCameraActive(false)
   preview.clear()
@@ -1257,6 +1574,7 @@ window.addEventListener(
     sourceBeforeMetadata = []
     resetFilterWorkspace()
     session.pages.length = 0
+    session.watermarkConfig = null
     filterPanel.destroy()
     metadataPanel.destroy()
     camera.dispose()
